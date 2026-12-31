@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#10243a">
+<title>{% block title %}ContractorFlow — Construction operations{% endblock %}</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700;800&family=Manrope:wght@500;600;700;800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/static/style.css?v=11">
+</head>
+<body>
+<header class="site-header">
+ <a class="brand" href="/"><span class="brand-mark">C</span><span>Contractor<span class="brand-accent">Flow</span><small>CONSTRUCTION OPERATIONS</small></span></a>
+ <nav class="main-nav">
+  <a href="/dashboard">Overview</a><a href="/customers">Customers</a><a href="/projects">Projects</a><a href="/work">Field work</a><a href="/change-orders">Change orders</a><a href="/invoices">Finance</a><a href="/reports">Reports</a>
+ </nav>
+ <div class="header-actions"><a class="header-link" href="/login">Sign in</a><a class="btn btn-primary btn-sm" href="/register">Get started</a></div>
+</header>
+<main class="page-shell">{% block content %}{% endblock %}</main>
+<footer class="site-footer"><span>© 2026 ContractorFlow</span><span>Built for the people who build.</span></footer>
+</body></html>
