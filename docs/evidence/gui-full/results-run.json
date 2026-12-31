@@ -1,0 +1,147 @@
+[
+  {
+    "name": "create organization",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "name": "create project",
+    "ok": true,
+    "detail": "cc35b643-ab54-4d37-a2f5-0fca556e565d"
+  },
+  {
+    "name": "invite user",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "name": "upload drawing",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "name": "RFI answered",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "name": "assign submittal reviewer (via API: dropdown)",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "name": "submittal reviewed",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "name": "inspection with failed item creates punch item",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "name": "schedule activity and milestone",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "name": "milestone on dashboard",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "name": "meeting minutes published",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "name": "timesheet logged",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "name": "interrupted form leaves no record",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "name": "budget entry",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "name": "create contract with cost-coded line (via API: dropdowns)",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "name": "approve contract in GUI",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "name": "create and route change order (via API: dropdowns)",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "name": "approve change order in GUI",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "name": "pay application totals",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "name": "export budget CSV",
+    "ok": true,
+    "detail": "docs/evidence/gui-full/budget-export.csv"
+  },
+  {
+    "name": "upload BIM model and read its elements",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "name": "open the model in the 3D viewer",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "name": "bidder submits through private link without an account",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "name": "award bid creates subcontract",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "name": "add subcontractor to project (via API: dropdown)",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "name": "subcontractor cannot see financial or internal tools",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "name": "subcontractor sees no unassigned RFIs",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "name": "enable two-factor login",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "name": "sign in with authenticator code",
+    "ok": true,
+    "detail": ""
+  }
+]
