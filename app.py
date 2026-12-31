@@ -79,60 +79,100 @@ def require_user(request,s):
  if not u: raise HTTPException(401,'Please sign in with a verified account.')
  return u
 def _smtp_send_message(msg, recipient):
- """Send an email using the SMTP mode configured in Railway variables."""
- host = os.getenv("SMTP_HOST", "").strip()
- user = os.getenv("SMTP_USER", "").strip()
- password = os.getenv("SMTP_PASSWORD", os.getenv("SMTP_PASS", "")).strip()
- sender = os.getenv("SMTP_FROM", user).strip()
- use_ssl = os.getenv("SMTP_USE_SSL", "false").strip().lower() in ("1", "true", "yes", "on")
- default_port = "465" if use_ssl else "587"
- try:
-  port = int(os.getenv("SMTP_PORT", default_port))
- except ValueError:
-  logger.error("SMTP_PORT must be a valid integer.")
-  return False
+    """
+    Deliver mail through Gmail SMTP using implicit TLS (SSL) on port 465
+    by default. Supports SMTP_PASSWORD and the legacy SMTP_PASS variable.
+    Never logs credentials or verification codes.
+    """
+    host = os.getenv("SMTP_HOST", "smtp.gmail.com").strip()
+    user = os.getenv("SMTP_USER", "").strip()
+    password = (
+        os.getenv("SMTP_PASSWORD")
+        or os.getenv("SMTP_PASS")
+        or ""
+    ).strip()
+    sender = os.getenv("SMTP_FROM", user).strip()
 
- if not all([host, user, password, sender]):
-  logger.error("SMTP configuration incomplete: SMTP_HOST, SMTP_USER, SMTP_PASSWORD and SMTP_FROM are required.")
-  return False
+    # ContractorFlow's verified Colab configuration is Gmail SSL/465.
+    # Default to that mode so a missing SMTP_USE_SSL variable does not
+    # accidentally switch the application to STARTTLS/587.
+    ssl_setting = os.getenv("SMTP_USE_SSL", "true").strip().lower()
+    use_ssl = ssl_setting in ("1", "true", "yes", "on")
+    try:
+        port = int(os.getenv("SMTP_PORT", "465" if use_ssl else "587"))
+    except (TypeError, ValueError):
+        logger.error("SMTP_PORT must be a valid integer.")
+        return False
 
- # Use implicit TLS on port 465, or STARTTLS on port 587.
- if use_ssl and port != 465:
-  logger.warning("SMTP_USE_SSL is enabled with port %s; Gmail SSL normally uses port 465.", port)
- if not use_ssl and port == 465:
-  logger.error("SMTP port 465 requires SMTP_USE_SSL=true. Set SMTP_USE_SSL=true or use port 587 with STARTTLS.")
-  return False
+    if not recipient or not all((host, user, password, sender)):
+        logger.error(
+            "SMTP configuration incomplete. Required: SMTP_HOST, SMTP_USER, "
+            "SMTP_PASSWORD (or SMTP_PASS), and SMTP_FROM."
+        )
+        return False
 
- msg["From"] = sender
- msg["To"] = recipient
+    if use_ssl and port != 465:
+        logger.error("SMTP_USE_SSL=true requires SMTP_PORT=465 for Gmail.")
+        return False
+    if not use_ssl and port == 465:
+        logger.error("Gmail port 465 requires SMTP_USE_SSL=true.")
+        return False
 
- try:
-  if use_ssl:
-   context = ssl.create_default_context()
-   with smtplib.SMTP_SSL(host, port, context=context, timeout=30) as smtp:
-    smtp.ehlo()
-    smtp.login(user, password)
-    refused = smtp.send_message(msg)
-  else:
-   context = ssl.create_default_context()
-   with smtplib.SMTP(host, port, timeout=30) as smtp:
-    smtp.ehlo()
-    smtp.starttls(context=context)
-    smtp.ehlo()
-    smtp.login(user, password)
-    refused = smtp.send_message(msg)
+    # Ensure a single, valid From/To header.
+    msg["From"] = sender
+    msg["To"] = recipient
 
-  if refused:
-   logger.error("SMTP server refused recipient(s): %s", ", ".join(refused.keys()))
-   return False
+    try:
+        context = ssl.create_default_context()
 
-  logger.info("SMTP accepted email for %s using %s:%s (SSL=%s).",
-              recipient, host, port, use_ssl)
-  return True
- except Exception:
-  # Log the full exception in Railway Deploy Logs; never log the password or OTP.
-  logger.exception("SMTP delivery failed for recipient %s.", recipient)
-  return False
+        if use_ssl:
+            # Same transport that was successfully tested in Google Colab.
+            with smtplib.SMTP_SSL(
+                host,
+                port,
+                context=context,
+                timeout=30
+            ) as smtp:
+                smtp.ehlo()
+                smtp.login(user, password)
+                refused = smtp.send_message(msg)
+        else:
+            # Optional Gmail STARTTLS mode on port 587.
+            with smtplib.SMTP(host, port, timeout=30) as smtp:
+                smtp.ehlo()
+                smtp.starttls(context=context)
+                smtp.ehlo()
+                smtp.login(user, password)
+                refused = smtp.send_message(msg)
+
+        if refused:
+            logger.error(
+                "SMTP refused recipient(s): %s",
+                ", ".join(refused.keys())
+            )
+            return False
+
+        logger.info(
+            "SMTP accepted message for recipient %s via %s:%s (SSL=%s).",
+            recipient, host, port, use_ssl
+        )
+        return True
+
+    except smtplib.SMTPAuthenticationError:
+        logger.exception(
+            "Gmail SMTP authentication failed. Check SMTP_USER and "
+            "the Google App Password stored in Railway variables."
+        )
+        return False
+    except smtplib.SMTPRecipientsRefused:
+        logger.exception("SMTP server refused recipient %s.", recipient)
+        return False
+    except (smtplib.SMTPException, OSError, ssl.SSLError):
+        logger.exception("SMTP transport failed for recipient %s.", recipient)
+        return False
+    except Exception:
+        logger.exception("Unexpected email delivery failure for %s.", recipient)
+        return False
 
 
 def send_email(to_email, subject, body):
@@ -147,27 +187,36 @@ def generate_otp():
  return f"{secrets.randbelow(900000)+100000:06d}"
 
 def send_otp_email(to_email, code):
- """Send the six-digit email-verification code using the shared SMTP transport."""
- subject = f"{APP_NAME} email verification code"
- expiry = int(config.AUTH.get("otp_expiry_minutes", 10))
- body = f"""Welcome to {APP_NAME}.
+    """Send a six-digit ContractorFlow verification code by email."""
+    if not re.fullmatch(r"\\d{6}", str(code)):
+        logger.error("Refusing to send an OTP that is not exactly six digits.")
+        return False
 
-Your email verification code is: {code}
+    subject = f"{APP_NAME} email verification code"
+    expiry = int(config.AUTH.get("otp_expiry_minutes", 10))
+    body = (
+        f"Welcome to {APP_NAME}.\\n\\n"
+        f"Your email verification code is: {code}\\n\\n"
+        f"This code expires in {expiry} minutes. "
+        "If you did not request this account, you can ignore this email.\\n"
+        "For your security, never share this code with anyone."
+    )
 
-This code expires in {expiry} minutes. If you did not request this account, you can ignore this email.
-For your security, never share this code with anyone."""
-
- msg = EmailMessage()
- msg["Subject"] = subject
- msg.set_content(body)
- msg.add_alternative(f"""<html><body style="font-family:Arial,sans-serif;color:#172033">
- <div style="max-width:520px;margin:auto;padding:28px;border:1px solid #e5e7eb;border-radius:12px">
- <h2>{APP_NAME}</h2><p>Use this code to verify your email address:</p>
- <div style="font-size:32px;letter-spacing:8px;font-weight:bold;padding:18px;background:#f3f6fa;text-align:center">{code}</div>
- <p>This code expires in {expiry} minutes.</p><p>If you did not request this account, ignore this email. Never share this code.</p>
- </div></body></html>""", subtype="html")
-
- return _smtp_send_message(msg, to_email)
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg.set_content(body)
+    msg.add_alternative(
+        f"""<html><body style="font-family:Arial,sans-serif;color:#172033">
+        <div style="max-width:520px;margin:auto;padding:28px;border:1px solid #e5e7eb;border-radius:12px">
+          <h2>{APP_NAME}</h2>
+          <p>Use this code to verify your email address:</p>
+          <div style="font-size:32px;letter-spacing:8px;font-weight:bold;padding:18px;background:#f3f6fa;text-align:center">{code}</div>
+          <p>This code expires in {expiry} minutes.</p>
+          <p>If you did not request this account, ignore this email. Never share this code.</p>
+        </div></body></html>""",
+        subtype="html"
+    )
+    return _smtp_send_message(msg, to_email)
 
 
 def issue_otp(u,s):
