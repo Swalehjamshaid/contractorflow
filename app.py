@@ -18,6 +18,9 @@ from sqlalchemy import create_engine, String, Integer, DateTime, ForeignKey, Boo
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker, Session
 from pwdlib import PasswordHash
 
+# Railway-friendly logging; never log SMTP credentials or OTP values.
+logging.basicConfig(level=os.getenv('LOG_LEVEL', 'INFO').upper())
+
 logger=logging.getLogger('contractorflow')
 APP_NAME=config.APP_NAME
 DATABASE_URL=os.getenv('DATABASE_URL','sqlite:///./contractorflow.db')
@@ -81,7 +84,24 @@ def require_user(request,s):
  return u
 def _smtp_send_message(msg, recipient):
     """Delegate email transport to the separate Gmail SMTP module."""
-    return smtp_send_message(msg, recipient)
+    logger.info(
+        "SMTP send requested: host=%s port=%s ssl=%s user_configured=%s password_configured=%s",
+        os.getenv("SMTP_HOST", "smtp.gmail.com"),
+        os.getenv("SMTP_PORT", "465"),
+        os.getenv("SMTP_USE_SSL", "true"),
+        bool(os.getenv("SMTP_USER")),
+        bool(os.getenv("SMTP_PASSWORD") or os.getenv("SMTP_PASS")),
+    )
+    try:
+        sent = smtp_send_message(msg, recipient)
+        if sent:
+            logger.info("SMTP send accepted for recipient=%s", recipient)
+        else:
+            logger.error("SMTP send returned failure for recipient=%s", recipient)
+        return sent
+    except Exception:
+        logger.exception("Unexpected SMTP module error for recipient=%s", recipient)
+        return False
 
 
 def send_email(to_email, subject, body):
@@ -262,7 +282,15 @@ def register(request:Request,company_name:str=Form(''),email:str=Form(...),passw
  existing=s.scalar(select(User).where(func.lower(User.email)==email))
  if existing:
   if not existing.verified and existing.active:
-   return RedirectResponse('/verify-email?email='+email,303)
+   try:
+    code=issue_otp(existing,s)
+   except HTTPException as e:
+    return page(request,'verify_email.html',email=email,error=str(e.detail),notice=None)
+   if send_otp_email(email,code):
+    logger.info("Verification OTP resent for existing pending account.")
+    return RedirectResponse('/verify-email?email='+email,303)
+   logger.error("OTP resend failed for existing pending account.")
+   return page(request,'verify_email.html',email=email,error='Email delivery failed. Please check SMTP configuration and try Resend code.',notice=None)
   return page(request,'register.html',error='This email is already registered. Please sign in.')
  c=Company(name=company_name); s.add(c); s.flush()
  u=User(company_id=c.id,email=email,password_hash=password_hash.hash(password),role='owner_admin',verified=False,active=True,full_name=full_name)
