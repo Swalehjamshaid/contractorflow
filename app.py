@@ -1,4 +1,4 @@
-import os, secrets, smtplib, logging, re
+import os, secrets, smtplib, logging, re, ssl
 from io import BytesIO
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
@@ -78,74 +78,97 @@ def require_user(request,s):
  u=current_user(request,s)
  if not u: raise HTTPException(401,'Please sign in with a verified account.')
  return u
-def send_email(to_email,subject,body):
- host=os.getenv('SMTP_HOST','').strip()
- user=os.getenv('SMTP_USER','').strip()
- pw=os.getenv('SMTP_PASSWORD','').strip()
- sender=os.getenv('SMTP_FROM','').strip()
- port=int(os.getenv('SMTP_PORT','587'))
- if not all([host,user,pw,sender]):
-  logger.warning("SMTP is not configured: one or more SMTP environment variables are missing.")
-  return False
- msg=EmailMessage()
- msg['Subject']=subject
- msg['From']=sender
- msg['To']=to_email
- msg.set_content(body)
+def _smtp_send_message(msg, recipient):
+ """Send an email using the SMTP mode configured in Railway variables."""
+ host = os.getenv("SMTP_HOST", "").strip()
+ user = os.getenv("SMTP_USER", "").strip()
+ password = os.getenv("SMTP_PASSWORD", os.getenv("SMTP_PASS", "")).strip()
+ sender = os.getenv("SMTP_FROM", user).strip()
+ use_ssl = os.getenv("SMTP_USE_SSL", "false").strip().lower() in ("1", "true", "yes", "on")
+ default_port = "465" if use_ssl else "587"
  try:
-  if os.getenv('SMTP_USE_SSL','false').lower() in ('1','true','yes'):
-   with smtplib.SMTP_SSL(host,port,timeout=25) as smtp:
-    smtp.login(user,pw)
-    smtp.send_message(msg)
+  port = int(os.getenv("SMTP_PORT", default_port))
+ except ValueError:
+  logger.error("SMTP_PORT must be a valid integer.")
+  return False
+
+ if not all([host, user, password, sender]):
+  logger.error("SMTP configuration incomplete: SMTP_HOST, SMTP_USER, SMTP_PASSWORD and SMTP_FROM are required.")
+  return False
+
+ # Use implicit TLS on port 465, or STARTTLS on port 587.
+ if use_ssl and port != 465:
+  logger.warning("SMTP_USE_SSL is enabled with port %s; Gmail SSL normally uses port 465.", port)
+ if not use_ssl and port == 465:
+  logger.error("SMTP port 465 requires SMTP_USE_SSL=true. Set SMTP_USE_SSL=true or use port 587 with STARTTLS.")
+  return False
+
+ msg["From"] = sender
+ msg["To"] = recipient
+
+ try:
+  if use_ssl:
+   context = ssl.create_default_context()
+   with smtplib.SMTP_SSL(host, port, context=context, timeout=30) as smtp:
+    smtp.ehlo()
+    smtp.login(user, password)
+    refused = smtp.send_message(msg)
   else:
-   with smtplib.SMTP(host,port,timeout=25) as smtp:
+   context = ssl.create_default_context()
+   with smtplib.SMTP(host, port, timeout=30) as smtp:
     smtp.ehlo()
-    smtp.starttls()
+    smtp.starttls(context=context)
     smtp.ehlo()
-    smtp.login(user,pw)
-    smtp.send_message(msg)
-  logger.info("Verification email sent successfully to %s", to_email)
+    smtp.login(user, password)
+    refused = smtp.send_message(msg)
+
+  if refused:
+   logger.error("SMTP server refused recipient(s): %s", ", ".join(refused.keys()))
+   return False
+
+  logger.info("SMTP accepted email for %s using %s:%s (SSL=%s).",
+              recipient, host, port, use_ssl)
   return True
  except Exception:
-  logger.exception("SMTP delivery failed for %s", to_email)
+  # Log the full exception in Railway Deploy Logs; never log the password or OTP.
+  logger.exception("SMTP delivery failed for recipient %s.", recipient)
   return False
+
+
+def send_email(to_email, subject, body):
+ """Send a plain-text application email, such as a team invitation."""
+ msg = EmailMessage()
+ msg["Subject"] = subject
+ msg.set_content(body)
+ return _smtp_send_message(msg, to_email)
+
 
 def generate_otp():
  return f"{secrets.randbelow(900000)+100000:06d}"
 
 def send_otp_email(to_email, code):
- subject=f"{APP_NAME} email verification code"
- expiry=int(config.AUTH.get("otp_expiry_minutes",10))
- body=f"""Welcome to {APP_NAME}.
+ """Send the six-digit email-verification code using the shared SMTP transport."""
+ subject = f"{APP_NAME} email verification code"
+ expiry = int(config.AUTH.get("otp_expiry_minutes", 10))
+ body = f"""Welcome to {APP_NAME}.
 
 Your email verification code is: {code}
 
 This code expires in {expiry} minutes. If you did not request this account, you can ignore this email.
 For your security, never share this code with anyone."""
- host=os.getenv("SMTP_HOST","").strip(); user=os.getenv("SMTP_USER","").strip()
- pw=os.getenv("SMTP_PASSWORD",os.getenv("SMTP_PASS","")).strip()
- sender=os.getenv("SMTP_FROM","").strip(); port=int(os.getenv("SMTP_PORT","587"))
- if not all([host,user,pw,sender]):
-  logger.error("SMTP is not configured; verification email was not sent.")
-  return False
- msg=EmailMessage(); msg["Subject"]=subject; msg["From"]=sender; msg["To"]=to_email
+
+ msg = EmailMessage()
+ msg["Subject"] = subject
  msg.set_content(body)
  msg.add_alternative(f"""<html><body style="font-family:Arial,sans-serif;color:#172033">
  <div style="max-width:520px;margin:auto;padding:28px;border:1px solid #e5e7eb;border-radius:12px">
  <h2>{APP_NAME}</h2><p>Use this code to verify your email address:</p>
  <div style="font-size:32px;letter-spacing:8px;font-weight:bold;padding:18px;background:#f3f6fa;text-align:center">{code}</div>
  <p>This code expires in {expiry} minutes.</p><p>If you did not request this account, ignore this email. Never share this code.</p>
- </div></body></html>""",subtype="html")
- try:
-  if os.getenv("SMTP_USE_SSL","false").lower() in ("1","true","yes"):
-   with smtplib.SMTP_SSL(host,port,timeout=25) as smtp:
-    smtp.login(user,pw); smtp.send_message(msg)
-  else:
-   with smtplib.SMTP(host,port,timeout=25) as smtp:
-    smtp.ehlo(); smtp.starttls(); smtp.ehlo(); smtp.login(user,pw); smtp.send_message(msg)
-  logger.info("OTP email sent to %s",to_email); return True
- except Exception:
-  logger.exception("OTP email delivery failed for %s",to_email); return False
+ </div></body></html>""", subtype="html")
+
+ return _smtp_send_message(msg, to_email)
+
 
 def issue_otp(u,s):
  now=datetime.utcnow()
