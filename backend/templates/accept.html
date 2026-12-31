@@ -1,0 +1,1 @@
+{% extends "base.html" %}{% block content %}<section class="panel narrow"><h1>Activate account</h1><p>{{email}}</p>{% if error %}<p class="error">{{error}}</p>{% endif %}<form method="post"><label>Choose password (12+ characters)</label><input type="password" name="password" minlength="12" required><button>Activate</button></form></section>{% endblock %}
