@@ -8,25 +8,47 @@ import os
 import smtplib
 import ssl
 from email.message import EmailMessage
+from email.utils import parseaddr
 
 logger = logging.getLogger("contractorflow.smtp")
 
 
+def _resolve_sender(user: str) -> str:
+    raw_sender = (
+        os.getenv("EMAIL_FROM", "").strip()
+        or os.getenv("SMTP_FROM", "").strip()
+        or user
+    )
+    display_name, addr = parseaddr(raw_sender)
+    if not addr:
+        addr = user
+    return f"{display_name} <{addr}>" if display_name else addr
+
+
 def send_message(message: EmailMessage, recipient: str) -> bool:
     """Send an EmailMessage through Gmail SSL (465) or STARTTLS (587)."""
-    host = os.getenv("SMTP_HOST", "smtp.gmail.com").strip()
-    user = os.getenv("SMTP_USER", "").strip()
-    password = (os.getenv("SMTP_PASSWORD", "").strip()
-                or os.getenv("SMTP_PASS", "").strip())
-    sender = os.getenv("SMTP_FROM", "").strip() or user
+    host = os.getenv("SMTP_HOST", "smtp.gmail.com").strip() or "smtp.gmail.com"
+    user = (
+        os.getenv("SMTP_USER", "").strip()
+        or os.getenv("GMAIL_USER", "").strip()
+    )
+    password = (
+        os.getenv("SMTP_PASSWORD", "").replace(" ", "").strip()
+        or os.getenv("SMTP_PASS", "").replace(" ", "").strip()
+        or os.getenv("GMAIL_APP_PASSWORD", "").replace(" ", "").strip()
+    )
+    sender = _resolve_sender(user)
     recipient = recipient.strip()
 
-    use_ssl = os.getenv("SMTP_USE_SSL", "true").strip().lower() in {
-        "1", "true", "yes", "on"
-    }
+    use_ssl_raw = os.getenv("SMTP_USE_SSL", "").strip().lower()
+    use_ssl = (
+        use_ssl_raw in {"1", "true", "yes", "on"}
+        if use_ssl_raw
+        else os.getenv("SMTP_PORT", "465").strip() == "465"
+    )
     default_port = "465" if use_ssl else "587"
     try:
-        port = int(os.getenv("SMTP_PORT", default_port))
+        port = int(os.getenv("SMTP_PORT", default_port).strip() or default_port)
     except ValueError:
         logger.error("SMTP configuration error: SMTP_PORT must be an integer")
         return False
@@ -52,46 +74,70 @@ def send_message(message: EmailMessage, recipient: str) -> bool:
         message["To"] = recipient
 
     context = ssl.create_default_context()
-    logger.info("SMTP connection starting: host=%s port=%s ssl=%s", host, port, use_ssl)
+    attempts = (
+        [("ssl", port), ("starttls", 587)]
+        if use_ssl
+        else [("starttls", port), ("ssl", 465)]
+    )
 
-    try:
-        if use_ssl:
-            with smtplib.SMTP_SSL(host, port, context=context, timeout=30) as smtp:
-                smtp.ehlo()
-                logger.info("Gmail SSL connection established")
-                smtp.login(user, password)
-                logger.info("Gmail SMTP authentication successful")
-                refused = smtp.send_message(message)
-        else:
-            with smtplib.SMTP(host, port, timeout=30) as smtp:
-                smtp.ehlo()
-                smtp.starttls(context=context)
-                smtp.ehlo()
-                logger.info("Gmail STARTTLS connection established")
-                smtp.login(user, password)
-                logger.info("Gmail SMTP authentication successful")
-                refused = smtp.send_message(message)
+    for mode, attempt_port in attempts:
+        logger.info(
+            "SMTP connection starting: host=%s port=%s mode=%s",
+            host, attempt_port, mode,
+        )
+        try:
+            if mode == "ssl":
+                with smtplib.SMTP_SSL(
+                    host, attempt_port, context=context, timeout=30
+                ) as smtp:
+                    smtp.ehlo()
+                    logger.info("Gmail SSL connection established")
+                    smtp.login(user, password)
+                    logger.info("Gmail SMTP authentication successful")
+                    refused = smtp.send_message(message)
+            else:
+                with smtplib.SMTP(host, attempt_port, timeout=30) as smtp:
+                    smtp.ehlo()
+                    smtp.starttls(context=context)
+                    smtp.ehlo()
+                    logger.info("Gmail STARTTLS connection established")
+                    smtp.login(user, password)
+                    logger.info("Gmail SMTP authentication successful")
+                    refused = smtp.send_message(message)
 
-        if refused:
-            logger.error("SMTP recipient refused: %s", ", ".join(refused.keys()))
+            if refused:
+                logger.error("SMTP recipient refused: %s", ", ".join(refused.keys()))
+                return False
+
+            logger.info("GMAIL SMTP ACCEPTED EMAIL: recipient=%s", recipient)
+            return True
+
+        except smtplib.SMTPAuthenticationError as error:
+            response = (
+                error.smtp_error.decode(errors="replace")
+                if isinstance(error.smtp_error, bytes)
+                else str(error.smtp_error)
+            )
+            logger.error(
+                "GMAIL AUTHENTICATION FAILED: code=%s response=%s",
+                error.smtp_code, response,
+            )
             return False
+        except smtplib.SMTPRecipientsRefused as error:
+            logger.error("GMAIL RECIPIENT REFUSED: %s", error.recipients)
+            return False
+        except smtplib.SMTPConnectError as error:
+            logger.warning(
+                "GMAIL CONNECTION FAILED (%s:%s): %s",
+                host, attempt_port, str(error),
+            )
+        except (TimeoutError, OSError) as error:
+            logger.warning(
+                "GMAIL NETWORK/TLS FAILURE (%s:%s): %s",
+                host, attempt_port, type(error).__name__,
+            )
+        except Exception:
+            logger.exception("GMAIL SMTP SEND FAILED: recipient=%s", recipient)
 
-        logger.info("GMAIL SMTP ACCEPTED EMAIL: recipient=%s", recipient)
-        return True
-
-    except smtplib.SMTPAuthenticationError as error:
-        response = (error.smtp_error.decode(errors="replace")
-                    if isinstance(error.smtp_error, bytes)
-                    else str(error.smtp_error))
-        logger.error("GMAIL AUTHENTICATION FAILED: code=%s response=%s",
-                     error.smtp_code, response)
-    except smtplib.SMTPRecipientsRefused as error:
-        logger.error("GMAIL RECIPIENT REFUSED: %s", error.recipients)
-    except smtplib.SMTPConnectError as error:
-        logger.error("GMAIL CONNECTION FAILED: %s", str(error))
-    except (TimeoutError, OSError) as error:
-        logger.exception("GMAIL NETWORK/TLS FAILURE: %s", type(error).__name__)
-    except Exception:
-        logger.exception("GMAIL SMTP SEND FAILED: recipient=%s", recipient)
-
+    logger.error("GMAIL SMTP SEND FAILED across all transports: recipient=%s", recipient)
     return False
