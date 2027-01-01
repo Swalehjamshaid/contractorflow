@@ -1,0 +1,16 @@
+Implementation status for this package
+
+- Updated app.py and AI routes pass Python syntax compilation.
+- ZIP integrity check passed.
+- Groq chatbot and structured AI draft workflows are included.
+- AI drafts are stored in PostgreSQL and require review.
+- Brevo integration function and existing settings are preserved.
+- A guarded, manually invoked database reset utility is included.
+
+Not verified here:
+- Live deployment on the user's Railway project.
+- Live Groq API authentication/model access.
+- Live Brevo email delivery.
+- Full end-to-end browser tests against Railway PostgreSQL.
+
+See README_FRESH_START_AND_GROQ.md before deployment and database reset.

@@ -1,0 +1,64 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="panel ai-intro">
+  <p class="eyebrow">YOUR CONSTRUCTION WORKSPACE</p>
+  <h1>ContractorFlow AI Assistant</h1>
+  <p>Ask questions, plan work and prepare construction documents with Groq AI. Your existing company records are not changed automatically.</p>
+  <p><strong>Review-first protection:</strong> every AI response is saved as a draft for your review. Nothing is applied to project or financial records automatically.</p>
+</section>
+<div class="ai-grid">
+  <section class="ai-card">
+    <h2>Chat with your AI assistant</h2>
+    <p class="ai-help">Ask a question in plain English. Example: “What are the main risks on a 120-day residential construction project?”</p>
+    <form method="post" action="/ai/chat">
+      <label for="message">What would you like help with?</label>
+      <textarea id="message" name="message" rows="6" minlength="2" maxlength="18000" required placeholder="Type your construction question here..."></textarea>
+      <button type="submit">Send to AI assistant</button>
+    </form>
+  </section>
+  <section class="ai-card">
+    <h2>Create a construction draft</h2>
+    <p class="ai-help">Choose a workflow and describe the project. The assistant will prepare structured information for you to check.</p>
+    <form method="post" action="/ai/generate">
+      <label for="module">What do you want to prepare?</label>
+      <select id="module" name="module" required>
+        <option value="project">New project setup</option>
+        <option value="estimate">Cost estimate / bid</option>
+        <option value="tasks">Tasks and work breakdown</option>
+        <option value="schedule">Project schedule and milestones</option>
+        <option value="daily_report">Daily site report</option>
+        <option value="change_order">Change order</option>
+        <option value="financial_analysis">Budget and financial analysis</option>
+        <option value="management_report">Management report</option>
+      </select>
+      <label for="prompt">Project details</label>
+      <textarea id="prompt" name="prompt" rows="6" minlength="10" maxlength="18000" required placeholder="Enter location, scope, dates, budget, progress and any requirements you know."></textarea>
+      <button type="submit">Prepare my draft</button>
+    </form>
+  </section>
+</div>
+<section class="panel">
+  <h2>Your AI drafts and conversations</h2>
+  <p class="ai-help">Drafts are private to your company. “Accept” records that you reviewed the draft; it does not update other ContractorFlow records yet.</p>
+  {% if drafts %}
+    {% for d in drafts %}
+      <article class="panel">
+        <div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap">
+          <h3>{{ d.module|replace('_',' ')|title }} · #{{ d.id }}</h3>
+          <span class="status-pill">{{ d.status|title }}</span>
+        </div>
+        <p><strong>Your request:</strong> {{ d.prompt }}</p>
+        <pre class="ai-output">{{ d.result_json }}</pre>
+        {% if d.status == 'pending' %}
+          <form method="post" action="/ai/drafts/{{ d.id }}/review" class="inlineform">
+            <button type="submit" name="decision" value="accepted">Mark as reviewed</button>
+            <button type="submit" name="decision" value="rejected" class="secondary">Reject draft</button>
+          </form>
+        {% endif %}
+      </article>
+    {% endfor %}
+  {% else %}
+    <p>No drafts yet. Start by asking the chatbot a question or creating a structured draft above.</p>
+  {% endif %}
+</section>
+{% endblock %}
