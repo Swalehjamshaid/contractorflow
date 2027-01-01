@@ -492,14 +492,31 @@ def send_email(to_email, subject, body):
     return _smtp_send_message(msg, to_email)
 
 
+def _env_bool(name: str, default: bool = False) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def email_verification_enabled() -> bool:
+    return _env_bool(
+        "EMAIL_VERIFICATION_ENABLED",
+        bool(getattr(config, "EMAIL_VERIFICATION_ENABLED", True)),
+    )
+
+
 def generate_otp():
-    return f"{secrets.randbelow(900000) + 100000:06d}"
+    digits = int(os.getenv("OTP_LENGTH", str(config.AUTH.get("otp_digits", 6))))
+    if not 4 <= digits <= 8:
+        raise RuntimeError("OTP_LENGTH must be between 4 and 8.")
+    return str(secrets.randbelow(10 ** digits)).zfill(digits)
 
 
 def send_otp_email(to_email, code):
     """Send the six-digit email-verification code using the configured email provider."""
     subject = f"{APP_NAME} email verification code"
-    expiry = int(config.AUTH.get("otp_expiry_minutes", 10))
+    expiry = int(os.getenv("OTP_EXPIRE_MINUTES", str(config.AUTH.get("otp_expiry_minutes", 10))))
     body = f"""Welcome to {APP_NAME}.
 
 Your email verification code is: {code}
@@ -524,8 +541,8 @@ For your security, never share this code with anyone."""
 
 def issue_otp(u, s):
     now = datetime.utcnow()
-    cooldown = int(config.AUTH.get("resend_cooldown_seconds", 60))
-    hourly_max = int(config.AUTH.get("max_resends_per_hour", 5))
+    cooldown = int(os.getenv("OTP_RESEND_COOLDOWN_SECONDS", str(config.AUTH.get("resend_cooldown_seconds", 60))))
+    hourly_max = int(os.getenv("OTP_MAX_RESENDS_PER_HOUR", str(config.AUTH.get("max_resends_per_hour", 5))))
     if u.otp_last_sent_at and (now - u.otp_last_sent_at).total_seconds() < cooldown:
         raise HTTPException(429, f"Please wait {cooldown} seconds before requesting another code.")
     if not u.otp_window_started_at or (now - u.otp_window_started_at).total_seconds() >= 3600:
@@ -535,7 +552,8 @@ def issue_otp(u, s):
         raise HTTPException(429, "Verification resend limit reached. Try again later.")
     code = generate_otp()
     u.verification_code_hash = password_hash.hash(code)
-    u.verification_expires_at = now + timedelta(minutes=int(config.AUTH.get("otp_expiry_minutes", 10)))
+    expiry_minutes = int(os.getenv("OTP_EXPIRE_MINUTES", str(config.AUTH.get("otp_expiry_minutes", 10))))
+    u.verification_expires_at = now + timedelta(minutes=expiry_minutes)
     u.otp_last_sent_at = now
     u.otp_sent_count = (u.otp_sent_count or 0) + 1
     u.otp_attempts = 0
@@ -572,13 +590,24 @@ AI_MODULES = {
     'chatbot': 'Answer the user conversationally as a US construction management assistant. Return JSON with keys answer, assumptions, missing_information, and suggested_next_steps.'
 }
 
+def _clean_secret_env(name: str) -> str:
+    """Read a Railway secret without accidentally retaining copied quote marks."""
+    value = os.getenv(name, '').strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+        value = value[1:-1].strip()
+    return value
+
+
 def groq_generate(module: str, user_prompt: str) -> dict:
-    api_key = os.getenv('GROQ_API_KEY', '').strip()
+    # Railway variable values should be entered without quotes. This also
+    # tolerates a value pasted with one matching pair of quote characters.
+    api_key = _clean_secret_env('GROQ_API_KEY')
     if not api_key:
         raise HTTPException(503, 'Groq is not configured. Add GROQ_API_KEY in Railway Variables.')
     if module not in AI_MODULES:
         raise HTTPException(400, 'Unsupported AI module.')
-    model_name = os.getenv('GROQ_MODEL', 'llama-3.3-70b-versatile').strip()
+
+    model_name = _clean_secret_env('GROQ_MODEL') or 'openai/gpt-oss-120b'
     system_text = (
         "You are ContractorFlow, an assistant for US construction contractors. "
         "Return valid JSON only, with a top-level object. Do not fabricate facts, "
@@ -599,22 +628,41 @@ def groq_generate(module: str, user_prompt: str) -> dict:
     request = urllib.request.Request(
         'https://api.groq.com/openai/v1/chat/completions',
         data=json.dumps(payload).encode('utf-8'),
-        headers={'Authorization': f'Bearer {api_key}', 'Content-Type': 'application/json'},
+        headers={
+            'Authorization': f'Bearer {api_key}',
+            'Content-Type': 'application/json',
+            'Accept': 'application/json',
+            'User-Agent': f'{APP_NAME}/Groq-integration'
+        },
         method='POST'
     )
     try:
         with urllib.request.urlopen(request, timeout=60) as response:
-            data = json.loads(response.read().decode('utf-8'))
+            raw_body = response.read().decode('utf-8', errors='replace')
+            data = json.loads(raw_body)
         content = data['choices'][0]['message']['content']
         parsed = json.loads(content)
         if not isinstance(parsed, dict):
             raise ValueError('Groq did not return a JSON object.')
         return parsed
     except urllib.error.HTTPError as exc:
-        body = exc.read().decode('utf-8', errors='replace')[:1000]
-        logger.error('Groq API error status=%s body=%s', exc.code, body)
-        raise HTTPException(502, f'Groq API request failed (HTTP {exc.code}). Check model and API key.')
-    except (urllib.error.URLError, TimeoutError) as exc:
+        body = exc.read().decode('utf-8', errors='replace')[:1500]
+        # The response body is useful for diagnosing 401/403. Never log the key.
+        logger.error(
+            'Groq API rejected request: status=%s model=%s response=%s',
+            exc.code, model_name, body
+        )
+        if exc.code == 401:
+            detail = 'Groq rejected the API key configured in Railway (HTTP 401). Check GROQ_API_KEY.'
+        elif exc.code == 403:
+            detail = (
+                'Groq denied the request (HTTP 403). Check the Railway key belongs to '
+                'the permitted Groq project and inspect the detailed Railway log.'
+            )
+        else:
+            detail = f'Groq API request failed (HTTP {exc.code}). Check Railway logs for details.'
+        raise HTTPException(502, detail)
+    except (urllib.error.URLError, TimeoutError):
         logger.exception('Groq connection failed')
         raise HTTPException(502, 'Could not connect to Groq. Please try again.')
     except (KeyError, ValueError, json.JSONDecodeError):
@@ -854,7 +902,7 @@ def register(
         return page(request, 'register.html', error=f"Use a password with at least {config.AUTH.get('password_min_length', 8)} characters.")
     existing = s.scalar(select(User).where(func.lower(User.email) == email))
     if existing:
-        if not existing.verified and existing.active:
+        if not existing.verified and existing.active and email_verification_enabled():
             try:
                 code = issue_otp(existing, s)
             except HTTPException as e:
@@ -873,28 +921,30 @@ def register(
         email=email,
         password_hash=password_hash.hash(password),
         role='owner_admin',
-        verified=False,
+        verified=not email_verification_enabled(),
         active=True,
         full_name=full_name,
     )
     s.add(u)
     s.flush()
-    try:
-        code = issue_otp(u, s)
-    except HTTPException as e:
-        s.rollback()
-        return page(request, 'register.html', error=e.detail)
-    sent = send_otp_email(email, code)
-    if not sent:
-        return page(
-            request,
-            'message.html',
-            title='Email delivery failed',
-            message='Your account is pending verification, but the email provider did not accept the message. Check the email provider settings and use Resend code.',
-            extra='',
-            email=email,
-        )
-    return RedirectResponse('/verify-email?email=' + email, 303)
+    if email_verification_enabled():
+        try:
+            code = issue_otp(u, s)
+        except HTTPException as e:
+            s.rollback()
+            return page(request, 'register.html', error=e.detail)
+        sent = send_otp_email(email, code)
+        if not sent:
+            return page(
+                request,
+                'message.html',
+                title='Email delivery failed',
+                message='Your account is pending verification, but the email provider did not accept the message. Check the configured email provider and use Resend code.',
+                extra='',
+                email=email,
+            )
+        return RedirectResponse('/verify-email?email=' + email, 303)
+    return RedirectResponse('/login', 303)
 
 
 @app.get('/verify-email', response_class=HTMLResponse)
@@ -911,11 +961,12 @@ def verify_email_form(request: Request, email: str = Form(...), code: str = Form
         return page(request, 'verify_email.html', email=email, error='Unable to verify this account. Check the email address or register again.', notice=None)
     if u.verified:
         return page(request, 'message.html', title='Already verified', message='This email address is already verified. You can sign in.', extra='')
-    if not re.fullmatch(r"\d{6}", code):
-        return page(request, 'verify_email.html', email=email, error='Enter the six-digit code.', notice=None)
+    otp_digits = int(os.getenv("OTP_LENGTH", str(config.AUTH.get("otp_digits", 6))))
+    if not re.fullmatch(rf"\d{{{otp_digits}}}", code):
+        return page(request, 'verify_email.html', email=email, error=f'Enter the {otp_digits}-digit code.', notice=None)
     if not u.verification_code_hash or not u.verification_expires_at or u.verification_expires_at < datetime.utcnow():
         return page(request, 'verify_email.html', email=email, error='This code has expired. Request a new code.', notice=None)
-    max_attempts = int(config.AUTH.get("max_otp_attempts", 5))
+    max_attempts = int(os.getenv("OTP_MAX_ATTEMPTS", str(config.AUTH.get("max_otp_attempts", 5))))
     if (u.otp_attempts or 0) >= max_attempts:
         return page(request, 'verify_email.html', email=email, error='Too many incorrect attempts. Request a new code.', notice=None)
     if not password_hash.verify(code, u.verification_code_hash):
@@ -976,13 +1027,15 @@ def api_register(payload: RegisterPayload, s: Session = Depends(db)):
     c = Company(name=payload.company_name.strip())
     s.add(c)
     s.flush()
-    u = User(company_id=c.id, email=email, password_hash=password_hash.hash(payload.password), role='owner_admin', verified=False, full_name=payload.full_name.strip())
+    u = User(company_id=c.id, email=email, password_hash=password_hash.hash(payload.password), role='owner_admin', verified=not email_verification_enabled(), full_name=payload.full_name.strip())
     s.add(u)
     s.flush()
-    code = issue_otp(u, s)
-    if not send_otp_email(email, code):
-        raise HTTPException(503, "Email delivery failed. Check the configured email provider and request a new code.")
-    return {"message": "Verification code sent. Complete email verification to activate your account.", "email": email}
+    if email_verification_enabled():
+        code = issue_otp(u, s)
+        if not send_otp_email(email, code):
+            raise HTTPException(503, "Email delivery failed. Check the configured email provider and request a new code.")
+        return {"message": "Verification code sent. Complete email verification to activate your account.", "email": email}
+    return {"message": "Registration successful. Email verification is disabled.", "email": email}
 
 
 @app.post('/api/v1/auth/verify-email')
@@ -994,7 +1047,7 @@ def api_verify(payload: VerifyPayload, s: Session = Depends(db)):
         raise HTTPException(409, "Email is already verified.")
     if not u.verification_code_hash or not u.verification_expires_at or u.verification_expires_at < datetime.utcnow():
         raise HTTPException(400, "Verification code expired. Request a new code.")
-    if (u.otp_attempts or 0) >= int(config.AUTH.get("max_otp_attempts", 5)):
+    if (u.otp_attempts or 0) >= int(os.getenv("OTP_MAX_ATTEMPTS", str(config.AUTH.get("max_otp_attempts", 5)))):
         raise HTTPException(429, "Too many incorrect attempts. Request a new code.")
     if not password_hash.verify(payload.code, u.verification_code_hash):
         u.otp_attempts = (u.otp_attempts or 0) + 1
