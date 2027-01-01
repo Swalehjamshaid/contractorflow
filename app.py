@@ -24,6 +24,8 @@ from pwdlib import PasswordHash
 logging.basicConfig(level=os.getenv('LOG_LEVEL', 'INFO').upper())
 
 logger = logging.getLogger('contractorflow')
+_EMAIL_PROVIDER_FOR_LOG = (getattr(config, 'EMAIL_PROVIDER', '') or os.getenv('EMAIL_PROVIDER', 'brevo_api')).strip().lower()
+logger.info("Email provider configured: provider=%s brevo_api_key_present=%s sender_present=%s", _EMAIL_PROVIDER_FOR_LOG, bool(getattr(config, 'BREVO_API_KEY', '') or os.getenv('BREVO_API_KEY', '')), bool(getattr(config, 'EMAIL_FROM', '') or os.getenv('EMAIL_FROM', '')))
 APP_NAME = config.APP_NAME
 DATABASE_URL = os.getenv('DATABASE_URL', 'sqlite:///./contractorflow.db')
 if DATABASE_URL.startswith('postgres://'):
@@ -234,109 +236,111 @@ def _resolve_smtp_from(smtp_user: str) -> str:
 
 
 def _brevo_api_send_message(msg: EmailMessage, recipient: str) -> bool:
-    """Send an EmailMessage through Brevo's HTTPS API (port 443)."""
-    api_key = os.getenv('BREVO_API_KEY', '').strip()
-    api_url = os.getenv(
-        'BREVO_API_URL',
-        'https://api.brevo.com/v3/smtp/email'
-    ).strip()
-    recipient = (recipient or '').strip()
+    """Send an EmailMessage using Brevo's HTTPS API (outbound port 443)."""
+    api_key = (getattr(config, "BREVO_API_KEY", "") or os.getenv("BREVO_API_KEY", "")).strip()
+    api_url = (getattr(config, "BREVO_API_URL", "") or os.getenv(
+        "BREVO_API_URL", "https://api.brevo.com/v3/smtp/email"
+    )).strip()
+    recipient = (recipient or "").strip()
 
-    if not api_key or not recipient:
-        logger.error(
-            "Brevo API configuration incomplete: api_key_configured=%s "
-            "recipient_configured=%s",
-            bool(api_key), bool(recipient)
-        )
+    if not api_key:
+        logger.error("Brevo configuration error: BREVO_API_KEY is not configured")
+        return False
+    if not recipient:
+        logger.error("Brevo configuration error: recipient address is empty")
+        return False
+    if not api_url.startswith("https://"):
+        logger.error("Brevo configuration error: BREVO_API_URL must use HTTPS")
         return False
 
-    # EMAIL_FROM may be either "Name <email@example.com>" or just an address.
     sender_value = (
-        os.getenv('EMAIL_FROM', '').strip()
-        or os.getenv('SMTP_FROM', '').strip()
-        or os.getenv('SMTP_USER', '').strip()
-    )
+        getattr(config, "EMAIL_FROM", "")
+        or os.getenv("EMAIL_FROM", "")
+        or os.getenv("SMTP_FROM", "")
+        or os.getenv("SMTP_USER", "")
+    ).strip()
     sender_name, sender_email = parseaddr(sender_value)
-    if not sender_email:
-        logger.error("Brevo API configuration error: EMAIL_FROM is not a valid email address")
+    if not sender_email or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", sender_email):
+        logger.error("Brevo configuration error: EMAIL_FROM must contain a valid sender email")
         return False
 
-    # Extract plain-text and HTML alternatives from the EmailMessage.
-    text_content = ''
-    html_content = ''
+    text_content = ""
+    html_content = ""
     if msg.is_multipart():
         for part in msg.walk():
-            if part.get_content_maintype() != 'text':
+            if part.get_content_maintype() != "text":
                 continue
             try:
                 content = part.get_content()
             except Exception:
                 continue
-            if part.get_content_subtype() == 'html':
+            if part.get_content_subtype() == "html":
                 html_content = content
-            elif part.get_content_subtype() == 'plain':
+            elif part.get_content_subtype() == "plain":
                 text_content = content
     else:
         try:
             content = msg.get_content()
         except Exception:
             content = str(msg)
-        if msg.get_content_subtype() == 'html':
+        if msg.get_content_subtype() == "html":
             html_content = content
         else:
             text_content = content
 
     payload = {
-        'sender': {'email': sender_email},
-        'to': [{'email': recipient}],
-        'subject': str(msg.get('Subject', 'ContractorFlow notification')),
+        "sender": {"email": sender_email},
+        "to": [{"email": recipient}],
+        "subject": str(msg.get("Subject", "ContractorFlow notification")),
     }
     if sender_name:
-        payload['sender']['name'] = sender_name
+        payload["sender"]["name"] = sender_name
     if html_content:
-        payload['htmlContent'] = html_content
+        payload["htmlContent"] = html_content
     if text_content:
-        payload['textContent'] = text_content
+        payload["textContent"] = text_content
     if not html_content and not text_content:
-        payload['textContent'] = 'ContractorFlow notification'
+        payload["textContent"] = "ContractorFlow notification"
 
     request = urllib.request.Request(
         api_url,
-        data=json.dumps(payload).encode('utf-8'),
+        data=json.dumps(payload).encode("utf-8"),
         headers={
-            'api-key': api_key,
-            'accept': 'application/json',
-            'content-type': 'application/json',
+            "api-key": api_key,
+            "accept": "application/json",
+            "content-type": "application/json",
         },
-        method='POST',
+        method="POST",
     )
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
-            response_body = response.read().decode('utf-8', errors='replace')
+            response_body = response.read().decode("utf-8", errors="replace")
             if 200 <= response.status < 300:
+                # Brevo normally returns a messageId. Do not log the message body or OTP.
                 logger.info(
-                    "Brevo API accepted email: status=%s recipient=%s",
-                    response.status, recipient
+                    "Brevo accepted email: status=%s recipient=%s message_id_present=%s",
+                    response.status, recipient, "messageId" in response_body
                 )
                 return True
-            logger.error("Brevo API returned unexpected status: %s", response.status)
+            logger.error("Brevo returned unexpected HTTP status: %s", response.status)
             return False
     except urllib.error.HTTPError as error:
-        # Do not log request headers or API key.
-        response_body = error.read().decode('utf-8', errors='replace')
+        response_body = error.read().decode("utf-8", errors="replace")
         logger.error(
-            "Brevo API rejected email: status=%s response=%s",
+            "Brevo rejected email: status=%s response=%s",
             error.code, response_body[:1000]
         )
         return False
-    except Exception as error:
-        logger.exception("Brevo API delivery failed: error=%s", type(error).__name__)
+    except urllib.error.URLError as error:
+        logger.error("Brevo network request failed: reason=%s", str(error.reason)[:300])
         return False
-
+    except Exception as error:
+        logger.exception("Brevo delivery failed: error_type=%s", type(error).__name__)
+        return False
 
 def _smtp_send_message(msg: EmailMessage, recipient: str) -> bool:
     """Send using Brevo HTTPS API or a configured SMTP provider."""
-    provider = os.getenv('EMAIL_PROVIDER', 'smtp').strip().lower()
+    provider = (getattr(config, 'EMAIL_PROVIDER', '') or os.getenv('EMAIL_PROVIDER', 'brevo_api')).strip().lower()
 
     # IMPORTANT: brevo_api must never enter SMTP configuration validation.
     if provider in {'brevo_api', 'brevo-api', 'api'}:
@@ -663,6 +667,7 @@ def register(
         return page(request, 'register.html', error=e.detail)
     sent = send_otp_email(email, code)
     if not sent:
+        logger.error("Registration verification email could not be sent: provider=%s recipient=%s", getattr(config, 'EMAIL_PROVIDER', os.getenv('EMAIL_PROVIDER', 'brevo_api')), email)
         return page(
             request,
             'message.html',
