@@ -315,32 +315,32 @@ def _resolve_smtp_from(smtp_user: str) -> str:
 
 
 def _brevo_api_send_message(msg: EmailMessage, recipient: str) -> bool:
-    """Send an EmailMessage through Brevo's HTTPS API (port 443)."""
-    api_key = (os.getenv('BREVO_API_KEY') or config.BREVO_API_KEY or '').strip()
-    api_url = (os.getenv('BREVO_API_URL') or config.BREVO_API_URL or 'https://api.brevo.com/v3/smtp/email').strip()
-    recipient = (recipient or '').strip()
+    """Send an EmailMessage through Brevo's HTTPS API with safe diagnostics."""
+    api_key = (os.getenv('BREVO_API_KEY') or getattr(config, 'BREVO_API_KEY', '') or '').strip()
+    api_url = (os.getenv('BREVO_API_URL') or getattr(config, 'BREVO_API_URL', '') or 'https://api.brevo.com/v3/smtp/email').strip()
+    recipient = (recipient or '').strip().lower()
 
-    if not api_key or not recipient:
-        logger.error(
-            "Brevo API configuration incomplete: api_key_configured=%s "
-            "recipient_configured=%s",
-            bool(api_key), bool(recipient)
-        )
+    if not api_key:
+        logger.error('Brevo configuration error: BREVO_API_KEY is missing.')
+        return False
+    if not recipient or not re.fullmatch(r'[^@\s]+@[^@\s]+\.[^@\s]+', recipient):
+        logger.error('Brevo configuration error: recipient email is invalid.')
+        return False
+    if not api_url.startswith('https://'):
+        logger.error('Brevo configuration error: HTTPS endpoint required.')
         return False
 
-    # EMAIL_FROM may be either "Name <email@example.com>" or just an address.
     sender_value = (
         os.getenv('EMAIL_FROM', '').strip()
-        or config.EMAIL_FROM
+        or getattr(config, 'EMAIL_FROM', '')
         or os.getenv('SMTP_FROM', '').strip()
         or os.getenv('SMTP_USER', '').strip()
     )
     sender_name, sender_email = parseaddr(sender_value)
-    if not sender_email:
-        logger.error("Brevo API configuration error: EMAIL_FROM is not a valid email address")
+    if not sender_email or not re.fullmatch(r'[^@\s]+@[^@\s]+\.[^@\s]+', sender_email):
+        logger.error('Brevo configuration error: EMAIL_FROM is missing or invalid.')
         return False
 
-    # Extract plain-text and HTML alternatives from the EmailMessage.
     text_content = ''
     html_content = ''
     if msg.is_multipart():
@@ -379,10 +379,6 @@ def _brevo_api_send_message(msg: EmailMessage, recipient: str) -> bool:
     if not html_content and not text_content:
         payload['textContent'] = 'ContractorFlow notification'
 
-    if not api_url.startswith('https://'):
-        logger.error('Brevo API configuration error: endpoint must use HTTPS')
-        return False
-
     request = urllib.request.Request(
         api_url,
         data=json.dumps(payload).encode('utf-8'),
@@ -397,20 +393,26 @@ def _brevo_api_send_message(msg: EmailMessage, recipient: str) -> bool:
         with urllib.request.urlopen(request, timeout=30) as response:
             response.read()
             if 200 <= response.status < 300:
-                logger.info("Brevo API accepted email: status=%s recipient=%s", response.status, recipient)
+                logger.info('Brevo accepted email: status=%s recipient=%s', response.status, recipient)
                 return True
-            logger.error("Brevo API returned unexpected status: %s", response.status)
+            logger.error('Brevo returned unexpected status: %s', response.status)
             return False
     except urllib.error.HTTPError as error:
-        # Do not log request headers or API key.
         response_body = error.read().decode('utf-8', errors='replace')
-        # Brevo's response may include account metadata; log only status and a short safe hint.
-        logger.error("Brevo API rejected email: status=%s", error.code)
+        try:
+            error_data = json.loads(response_body)
+            reason = error_data.get('message') or error_data.get('code') or 'No diagnostic message returned'
+        except Exception:
+            reason = 'Brevo returned a non-JSON error response'
+        logger.error('Brevo rejected email: HTTP %s; reason=%s', error.code, str(reason)[:500])
+        return False
+    except urllib.error.URLError as error:
+        reason_type = type(error.reason).__name__ if getattr(error, 'reason', None) is not None else 'ConnectionError'
+        logger.error('Brevo connection failed: %s', reason_type)
         return False
     except Exception as error:
-        logger.exception("Brevo API delivery failed: error=%s", type(error).__name__)
+        logger.exception('Unexpected Brevo email error: %s', type(error).__name__)
         return False
-
 
 def _smtp_send_message(msg: EmailMessage, recipient: str) -> bool:
     """Send using Brevo HTTPS API or a configured SMTP provider."""
