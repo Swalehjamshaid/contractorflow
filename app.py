@@ -190,18 +190,53 @@ class Expense(Base):
 
 
 Base.metadata.create_all(engine)
-# Safe additive migration for existing ContractorFlow databases. Never drops or recreates data.
-with engine.begin() as conn:
-    for column, definition in [
-        ('full_name', "VARCHAR(180) NOT NULL DEFAULT ''"),
-        ('verification_code_hash', "VARCHAR(255)"),
-        ('verification_expires_at', "TIMESTAMP"),
-        ('otp_last_sent_at', "TIMESTAMP"),
-        ('otp_window_started_at', "TIMESTAMP"),
-        ('otp_sent_count', "INTEGER NOT NULL DEFAULT 0"),
-        ('otp_attempts', "INTEGER NOT NULL DEFAULT 0"),
-    ]:
-        conn.execute(text(f"ALTER TABLE users ADD COLUMN IF NOT EXISTS {column} {definition}"))
+
+# Safe, additive schema repair for databases created by earlier ContractorFlow
+# versions. create_all() creates missing tables but does not add columns to
+# existing tables. This migration adds only missing model columns; it never
+# drops tables, truncates rows, or overwrites existing values.
+from sqlalchemy import inspect
+from sqlalchemy.sql.sqltypes import Integer as SAInteger, Float as SAFloat, Boolean as SABoolean, String as SAString, Text as SAText, DateTime as SADateTime
+
+
+def _migration_default(column):
+    # Defaults are used only when adding a NOT NULL column to a populated table.
+    if isinstance(column.type, SABoolean):
+        return 'FALSE' if engine.dialect.name == 'postgresql' else '0'
+    if isinstance(column.type, (SAInteger, SAFloat)):
+        return '0'
+    if isinstance(column.type, (SAString, SAText)):
+        return "''"
+    # Date/time fields are nullable when added to legacy tables.
+    return None
+
+
+def _repair_existing_schema():
+    inspector = inspect(engine)
+    with engine.begin() as conn:
+        for table in Base.metadata.sorted_tables:
+            if not inspector.has_table(table.name):
+                continue
+            existing = {item['name'] for item in inspect(conn).get_columns(table.name)}
+            for column in table.columns:
+                if column.name in existing or column.primary_key:
+                    continue
+                type_sql = column.type.compile(dialect=engine.dialect)
+                # Legacy rows cannot safely be assigned a company/project/user
+                # foreign key. Add those columns nullable; new writes still set them.
+                is_foreign_key = bool(list(column.foreign_keys))
+                nullable = column.nullable or is_foreign_key
+                definition = f'"{column.name}" {type_sql}'
+                default_sql = _migration_default(column)
+                if not nullable and default_sql is not None:
+                    definition += f' NOT NULL DEFAULT {default_sql}'
+                elif nullable:
+                    definition += ' NULL'
+                conn.execute(text(f'ALTER TABLE "{table.name}" ADD COLUMN {definition}'))
+                logger.warning('Added missing database column %s.%s; existing rows were preserved.', table.name, column.name)
+
+
+_repair_existing_schema()
 
 
 def db():
@@ -834,17 +869,27 @@ def logout(request: Request):
 @app.get('/dashboard', response_class=HTMLResponse)
 def dashboard(request: Request, s: Session = Depends(db)):
     u = require_user(request, s)
-    projects = list(s.scalars(select(Project).where(Project.company_id == u.company_id).order_by(Project.id.desc())))
-    users = list(s.scalars(select(User).where(User.company_id == u.company_id, User.active == True)))
-    totals = {
-        'projects': len(projects),
-        'tasks': s.scalar(select(func.count(Task.id)).where(Task.company_id == u.company_id)) or 0,
-        'reports': s.scalar(select(func.count(DailyReport.id)).where(DailyReport.company_id == u.company_id)) or 0,
-        'pending': s.scalar(select(func.count(ChangeOrder.id)).where(ChangeOrder.company_id == u.company_id, ChangeOrder.status == 'pending')) or 0,
-        'invoiced': s.scalar(select(func.coalesce(func.sum(Invoice.amount), 0)).where(Invoice.company_id == u.company_id)) or 0,
-        'expenses': s.scalar(select(func.coalesce(func.sum(Expense.amount), 0)).where(Expense.company_id == u.company_id)) or 0,
-    }
-    tasks = list(s.scalars(select(Task).where(Task.company_id == u.company_id).order_by(Task.id.desc()).limit(8)))
+    try:
+        projects = list(s.scalars(select(Project).where(Project.company_id == u.company_id).order_by(Project.id.desc())))
+        users = list(s.scalars(select(User).where(User.company_id == u.company_id, User.active == True)))
+        totals = {
+            'projects': len(projects),
+            'tasks': s.scalar(select(func.count(Task.id)).where(Task.company_id == u.company_id)) or 0,
+            'reports': s.scalar(select(func.count(DailyReport.id)).where(DailyReport.company_id == u.company_id)) or 0,
+            'pending': s.scalar(select(func.count(ChangeOrder.id)).where(ChangeOrder.company_id == u.company_id, ChangeOrder.status == 'pending')) or 0,
+            'invoiced': s.scalar(select(func.coalesce(func.sum(Invoice.amount), 0)).where(Invoice.company_id == u.company_id)) or 0,
+            'expenses': s.scalar(select(func.coalesce(func.sum(Expense.amount), 0)).where(Expense.company_id == u.company_id)) or 0,
+        }
+        tasks = list(s.scalars(select(Task).where(Task.company_id == u.company_id).order_by(Task.id.desc()).limit(8)))
+    except Exception:
+        # Keep the user signed in and expose a useful server-side traceback.
+        # Roll back the failed transaction before returning a safe dashboard state.
+        logger.exception('Dashboard database query failed for company_id=%s', u.company_id)
+        s.rollback()
+        projects, users, tasks = [], [], []
+        totals = {'projects': 0, 'tasks': 0, 'reports': 0, 'pending': 0, 'invoiced': 0, 'expenses': 0}
+        notice = 'Some dashboard data could not be loaded. The error has been recorded for the administrator.'
+        return page(request, 'dashboard.html', user=u, projects=projects, users=users, tasks=tasks, totals=totals, roles=ROLES, notice=notice)
     return page(request, 'dashboard.html', user=u, projects=projects, users=users, tasks=tasks, totals=totals, roles=ROLES)
 
 
