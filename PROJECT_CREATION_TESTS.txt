@@ -1,0 +1,17 @@
+ContractorFlow project creation fix - local test results
+Date: 2027-01-01
+
+Test environment: isolated local SQLite database and FastAPI TestClient.
+Authentication test used a test-only password-hash substitute because pwdlib was not installed in the offline test runtime. This is not a change to production authentication code.
+
+PASS: POST /login returns 303 to /dashboard for an existing verified test user.
+PASS: GET /projects returns HTTP 200 for an authenticated user.
+PASS: GET /projects renders the project register and create-project form.
+PASS: POST /projects accepts valid form data and returns 303 to /projects?created=1.
+PASS: Project record is committed and can be queried from the database.
+PASS: GET /projects after creation displays the saved project.
+PASS: Python syntax compilation of app.py and reset_database.py.
+
+Not tested: live Railway PostgreSQL, production migrations, live Brevo email delivery, external network integrations, and deployment-specific environment variables.
+
+The existing Brevo API implementation was not modified by this project-page fix.
