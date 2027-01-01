@@ -1,4 +1,6 @@
-import os, secrets, logging, re, smtplib, ssl
+import os, secrets, logging, re, smtplib, ssl, json
+import urllib.request
+import urllib.error
 from io import BytesIO
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
@@ -231,9 +233,115 @@ def _resolve_smtp_from(smtp_user: str) -> str:
     return f"{display_name} <{addr}>" if display_name else addr
 
 
+def _brevo_api_send_message(msg: EmailMessage, recipient: str) -> bool:
+    """Send an EmailMessage through Brevo's HTTPS API (port 443)."""
+    api_key = os.getenv('BREVO_API_KEY', '').strip()
+    api_url = os.getenv(
+        'BREVO_API_URL',
+        'https://api.brevo.com/v3/smtp/email'
+    ).strip()
+    recipient = (recipient or '').strip()
+
+    if not api_key or not recipient:
+        logger.error(
+            "Brevo API configuration incomplete: api_key_configured=%s "
+            "recipient_configured=%s",
+            bool(api_key), bool(recipient)
+        )
+        return False
+
+    # EMAIL_FROM may be either "Name <email@example.com>" or just an address.
+    sender_value = (
+        os.getenv('EMAIL_FROM', '').strip()
+        or os.getenv('SMTP_FROM', '').strip()
+        or os.getenv('SMTP_USER', '').strip()
+    )
+    sender_name, sender_email = parseaddr(sender_value)
+    if not sender_email:
+        logger.error("Brevo API configuration error: EMAIL_FROM is not a valid email address")
+        return False
+
+    # Extract plain-text and HTML alternatives from the EmailMessage.
+    text_content = ''
+    html_content = ''
+    if msg.is_multipart():
+        for part in msg.walk():
+            if part.get_content_maintype() != 'text':
+                continue
+            try:
+                content = part.get_content()
+            except Exception:
+                continue
+            if part.get_content_subtype() == 'html':
+                html_content = content
+            elif part.get_content_subtype() == 'plain':
+                text_content = content
+    else:
+        try:
+            content = msg.get_content()
+        except Exception:
+            content = str(msg)
+        if msg.get_content_subtype() == 'html':
+            html_content = content
+        else:
+            text_content = content
+
+    payload = {
+        'sender': {'email': sender_email},
+        'to': [{'email': recipient}],
+        'subject': str(msg.get('Subject', 'ContractorFlow notification')),
+    }
+    if sender_name:
+        payload['sender']['name'] = sender_name
+    if html_content:
+        payload['htmlContent'] = html_content
+    if text_content:
+        payload['textContent'] = text_content
+    if not html_content and not text_content:
+        payload['textContent'] = 'ContractorFlow notification'
+
+    request = urllib.request.Request(
+        api_url,
+        data=json.dumps(payload).encode('utf-8'),
+        headers={
+            'api-key': api_key,
+            'accept': 'application/json',
+            'content-type': 'application/json',
+        },
+        method='POST',
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            response_body = response.read().decode('utf-8', errors='replace')
+            if 200 <= response.status < 300:
+                logger.info(
+                    "Brevo API accepted email: status=%s recipient=%s",
+                    response.status, recipient
+                )
+                return True
+            logger.error("Brevo API returned unexpected status: %s", response.status)
+            return False
+    except urllib.error.HTTPError as error:
+        # Do not log request headers or API key.
+        response_body = error.read().decode('utf-8', errors='replace')
+        logger.error(
+            "Brevo API rejected email: status=%s response=%s",
+            error.code, response_body[:1000]
+        )
+        return False
+    except Exception as error:
+        logger.exception("Brevo API delivery failed: error=%s", type(error).__name__)
+        return False
+
+
 def _smtp_send_message(msg: EmailMessage, recipient: str) -> bool:
-    """Send email using the configured SMTP provider (Brevo or another SMTP service)."""
+    """Send using Brevo HTTPS API or a configured SMTP provider."""
     provider = os.getenv('EMAIL_PROVIDER', 'smtp').strip().lower()
+
+    # IMPORTANT: brevo_api must never enter SMTP configuration validation.
+    if provider in {'brevo_api', 'brevo-api', 'api'}:
+        return _brevo_api_send_message(msg, recipient)
+
     default_host = 'smtp-relay.brevo.com' if provider == 'brevo' else ''
     host = os.getenv('SMTP_HOST', default_host).strip()
     smtp_user = os.getenv('SMTP_USER', '').strip()
@@ -314,7 +422,7 @@ def generate_otp():
 
 
 def send_otp_email(to_email, code):
-    """Send the six-digit email-verification code using the configured SMTP provider."""
+    """Send the six-digit email-verification code using the configured email provider."""
     subject = f"{APP_NAME} email verification code"
     expiry = int(config.AUTH.get("otp_expiry_minutes", 10))
     body = f"""Welcome to {APP_NAME}.
@@ -532,7 +640,7 @@ def register(
                 logger.info("Verification OTP resent for existing pending account.")
                 return RedirectResponse('/verify-email?email=' + email, 303)
             logger.error("OTP resend failed for existing pending account.")
-            return page(request, 'verify_email.html', email=email, error='Email delivery failed. Please check Gmail SMTP configuration and try Resend code.', notice=None)
+            return page(request, 'verify_email.html', email=email, error='Email delivery failed. Check the configured email provider and try Resend code.', notice=None)
         return page(request, 'register.html', error='This email is already registered. Please sign in.')
     c = Company(name=company_name)
     s.add(c)
@@ -559,7 +667,7 @@ def register(
             request,
             'message.html',
             title='Email delivery failed',
-            message='Your account is pending verification, but Gmail SMTP did not accept the message. Check SMTP settings and use Resend code.',
+            message='Your account is pending verification, but the email provider did not accept the message. Check the email provider settings and use Resend code.',
             extra='',
             email=email,
         )
@@ -614,7 +722,7 @@ def resend_verification(request: Request, email: str = Form(...), s: Session = D
         return page(request, 'verify_email.html', email=email, error=str(e.detail), notice=None)
     if send_otp_email(email, code):
         return page(request, 'verify_email.html', email=email, error=None, notice='A new six-digit code has been sent.')
-    return page(request, 'verify_email.html', email=email, error='Email delivery failed. Check Gmail SMTP configuration and try again.', notice=None)
+    return page(request, 'verify_email.html', email=email, error='Email delivery failed. Check the configured email provider and try again.', notice=None)
 
 
 # Versioned JSON API for mobile/web clients. Codes are never returned by these endpoints.
@@ -650,7 +758,7 @@ def api_register(payload: RegisterPayload, s: Session = Depends(db)):
     s.flush()
     code = issue_otp(u, s)
     if not send_otp_email(email, code):
-        raise HTTPException(503, "Email delivery failed. Check Gmail SMTP configuration and request a new code.")
+        raise HTTPException(503, "Email delivery failed. Check the configured email provider and request a new code.")
     return {"message": "Verification code sent. Complete email verification to activate your account.", "email": email}
 
 
@@ -686,7 +794,7 @@ def api_resend(payload: ResendPayload, s: Session = Depends(db)):
         return generic
     code = issue_otp(u, s)
     if not send_otp_email(email, code):
-        raise HTTPException(503, "Email delivery failed. Check SMTP settings.")
+        raise HTTPException(503, "Email delivery failed. Check the configured email provider settings.")
     return generic
 
 
