@@ -1,273 +1,885 @@
-"""
-ContractorFlow — isolated Brevo registration test app.
-
-TEST ONLY:
-- This app tests registration, OTP generation, Brevo API submission and OTP verification.
-- It uses a separate `email_registration_tests` table.
-- It does NOT modify the existing ContractorFlow companies/users tables.
-- It is not a replacement for the full ContractorFlow production application.
-
-Railway start command for this temporary test:
-    uvicorn app:app --host 0.0.0.0 --port $PORT
-"""
-
-import os
-import re
-import json
-import secrets
-import hashlib
-import logging
+import os, secrets, logging, re, smtplib, ssl, json
 import urllib.request
 import urllib.error
+from io import BytesIO
+from openpyxl import Workbook
+from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+from openpyxl.utils import get_column_letter
+import config
 from datetime import datetime, timedelta
-from html import escape
-
-from fastapi import FastAPI, Form, HTTPException
-from fastapi.responses import HTMLResponse
-from sqlalchemy import create_engine, String, Integer, DateTime, select
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
+from email.message import EmailMessage
+from email.utils import parseaddr
+from typing import Optional
+from pathlib import Path
+from fastapi import FastAPI, Request, Form, Depends, HTTPException, UploadFile, File
+from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.templating import Jinja2Templates
+from fastapi.staticfiles import StaticFiles
+from starlette.middleware.sessions import SessionMiddleware
+from sqlalchemy import create_engine, String, Integer, DateTime, ForeignKey, Boolean, Text, Float, select, func, text
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker, Session
 from pwdlib import PasswordHash
 
-logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper())
-logger = logging.getLogger("contractorflow_brevo_test")
+# Railway-friendly logging; never log SMTP credentials or OTP values.
+logging.basicConfig(level=os.getenv('LOG_LEVEL', 'INFO').upper())
 
-APP_NAME = os.getenv("APP_NAME", "ContractorFlow")
-DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-if not DATABASE_URL:
-    raise RuntimeError("DATABASE_URL is missing. Set it in Railway Variables.")
-
-if DATABASE_URL.startswith("postgres://"):
-    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
-if DATABASE_URL.startswith("postgresql://"):
-    DATABASE_URL = DATABASE_URL.replace(
-        "postgresql://", "postgresql+psycopg://", 1
-    )
-
-engine = create_engine(DATABASE_URL, pool_pre_ping=True)
+logger = logging.getLogger('contractorflow')
+APP_NAME = config.APP_NAME
+DATABASE_URL = os.getenv('DATABASE_URL', 'sqlite:///./contractorflow.db')
+if DATABASE_URL.startswith('postgres://'):
+    DATABASE_URL = DATABASE_URL.replace('postgres://', 'postgresql://', 1)
+if DATABASE_URL.startswith('postgresql://'):
+    DATABASE_URL = DATABASE_URL.replace('postgresql://', 'postgresql+psycopg://', 1)
+engine = create_engine(
+    DATABASE_URL,
+    connect_args={'check_same_thread': False} if DATABASE_URL.startswith('sqlite') else {},
+    pool_pre_ping=True,
+)
 SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
 password_hash = PasswordHash.recommended()
+app = FastAPI(title=APP_NAME)
+app.add_middleware(
+    SessionMiddleware,
+    secret_key=os.getenv('SECRET_KEY', 'dev-only-change-this-secret-key-please'),
+    https_only=os.getenv('APP_ENV') == 'production',
+    same_site='lax',
+)
+BASE_DIR = Path(__file__).resolve().parent
 
-BREVO_API_KEY = os.getenv("BREVO_API_KEY", "").strip()
-BREVO_API_URL = os.getenv(
-    "BREVO_API_URL", "https://api.brevo.com/v3/smtp/email"
-).strip()
-EMAIL_FROM = os.getenv("EMAIL_FROM", "").strip()
-OTP_MINUTES = int(os.getenv("OTP_EXPIRE_MINUTES", "10"))
-OTP_PEPPER = os.getenv("SECRET_KEY", "")
-if not OTP_PEPPER:
-    raise RuntimeError("SECRET_KEY is missing. Set a strong secret in Railway Variables.")
+# Ensure directories exist before Starlette mounts them. StaticFiles raises
+# RuntimeError during import if the directory is missing on Railway.
+TEMPLATES_DIR = BASE_DIR / 'templates'
+STATIC_DIR = BASE_DIR / 'static'
+TEMPLATES_DIR.mkdir(parents=True, exist_ok=True)
+STATIC_DIR.mkdir(parents=True, exist_ok=True)
 
-app = FastAPI(title=f"{APP_NAME} — Brevo Registration Test")
+templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
+UPLOAD_DIR = Path(os.getenv('UPLOAD_DIR', str(BASE_DIR / 'uploads'))).expanduser()
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+app.mount('/static', StaticFiles(directory=str(STATIC_DIR), check_dir=False), name='static')
+app.mount('/uploads', StaticFiles(directory=str(UPLOAD_DIR), check_dir=False), name='uploads')
+ROLES = ['owner_admin', 'operations_manager', 'project_manager', 'site_supervisor', 'estimator', 'finance']
+ROLE_LABELS = {
+    'owner_admin': 'Owner / Admin',
+    'operations_manager': 'Operations Manager',
+    'project_manager': 'Project Manager',
+    'site_supervisor': 'Site Supervisor',
+    'estimator': 'Estimator',
+    'finance': 'Finance',
+}
 
 
 class Base(DeclarativeBase):
     pass
 
 
-class EmailRegistrationTest(Base):
-    __tablename__ = "email_registration_tests"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    email: Mapped[str] = mapped_column(String(255), index=True)
-    company_name: Mapped[str] = mapped_column(String(180))
-    otp_hash: Mapped[str] = mapped_column(String(255), nullable=False)
-    expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
-    verified_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+class Company(Base):
+    __tablename__ = 'companies'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(180))
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
-# Creates only the dedicated test table; does not drop or alter existing app tables.
+class User(Base):
+    __tablename__ = 'users'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    company_id: Mapped[int] = mapped_column(ForeignKey('companies.id'), index=True)
+    email: Mapped[str] = mapped_column(String(255), unique=True, index=True)
+    password_hash: Mapped[str] = mapped_column(String(255))
+    role: Mapped[str] = mapped_column(String(40), default='site_supervisor')
+    verified: Mapped[bool] = mapped_column(Boolean, default=False)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    verify_token: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    verify_expires: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    full_name: Mapped[str] = mapped_column(String(180), default='')
+    verification_code_hash: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    verification_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    otp_last_sent_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    otp_window_started_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    otp_sent_count: Mapped[int] = mapped_column(Integer, default=0)
+    otp_attempts: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class Project(Base):
+    __tablename__ = 'projects'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    company_id: Mapped[int] = mapped_column(ForeignKey('companies.id'), index=True)
+    name: Mapped[str] = mapped_column(String(200))
+    client: Mapped[str] = mapped_column(String(180), default='')
+    address: Mapped[str] = mapped_column(String(300), default='')
+    budget: Mapped[float] = mapped_column(Float, default=0)
+    status: Mapped[str] = mapped_column(String(30), default='active')
+    start_date: Mapped[str] = mapped_column(String(30), default='')
+    end_date: Mapped[str] = mapped_column(String(30), default='')
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class Task(Base):
+    __tablename__ = 'tasks'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    company_id: Mapped[int] = mapped_column(ForeignKey('companies.id'), index=True)
+    project_id: Mapped[Optional[int]] = mapped_column(ForeignKey('projects.id'), nullable=True)
+    created_by: Mapped[int] = mapped_column(ForeignKey('users.id'))
+    assigned_to: Mapped[Optional[int]] = mapped_column(ForeignKey('users.id'), nullable=True)
+    title: Mapped[str] = mapped_column(String(200))
+    description: Mapped[str] = mapped_column(Text, default='')
+    status: Mapped[str] = mapped_column(String(30), default='open')
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class DailyReport(Base):
+    __tablename__ = 'daily_reports'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    company_id: Mapped[int] = mapped_column(ForeignKey('companies.id'), index=True)
+    project_id: Mapped[int] = mapped_column(ForeignKey('projects.id'))
+    report_date: Mapped[str] = mapped_column(String(30))
+    weather: Mapped[str] = mapped_column(String(100), default='')
+    work_done: Mapped[str] = mapped_column(Text)
+    labor_hours: Mapped[float] = mapped_column(Float, default=0)
+    materials: Mapped[str] = mapped_column(Text, default='')
+    equipment: Mapped[str] = mapped_column(Text, default='')
+    photo_name: Mapped[str] = mapped_column(String(255), default='')
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class ChangeOrder(Base):
+    __tablename__ = 'change_orders'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    company_id: Mapped[int] = mapped_column(ForeignKey('companies.id'), index=True)
+    project_id: Mapped[int] = mapped_column(ForeignKey('projects.id'))
+    title: Mapped[str] = mapped_column(String(200))
+    details: Mapped[str] = mapped_column(Text, default='')
+    amount: Mapped[float] = mapped_column(Float, default=0)
+    status: Mapped[str] = mapped_column(String(30), default='pending')
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class Invoice(Base):
+    __tablename__ = 'invoices'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    company_id: Mapped[int] = mapped_column(ForeignKey('companies.id'), index=True)
+    project_id: Mapped[int] = mapped_column(ForeignKey('projects.id'))
+    invoice_number: Mapped[str] = mapped_column(String(60))
+    description: Mapped[str] = mapped_column(Text, default='')
+    amount: Mapped[float] = mapped_column(Float, default=0)
+    due_date: Mapped[str] = mapped_column(String(30), default='')
+    status: Mapped[str] = mapped_column(String(30), default='unpaid')
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class Payment(Base):
+    __tablename__ = 'payments'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    company_id: Mapped[int] = mapped_column(ForeignKey('companies.id'), index=True)
+    invoice_id: Mapped[int] = mapped_column(ForeignKey('invoices.id'))
+    amount: Mapped[float] = mapped_column(Float, default=0)
+    paid_date: Mapped[str] = mapped_column(String(30), default='')
+    method: Mapped[str] = mapped_column(String(80), default=''); note: Mapped[str] = mapped_column(Text, default='')
+
+
+class Expense(Base):
+    __tablename__ = 'expenses'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    company_id: Mapped[int] = mapped_column(ForeignKey('companies.id'), index=True)
+    project_id: Mapped[int] = mapped_column(ForeignKey('projects.id'))
+    category: Mapped[str] = mapped_column(String(100))
+    description: Mapped[str] = mapped_column(Text, default='')
+    amount: Mapped[float] = mapped_column(Float, default=0)
+    expense_date: Mapped[str] = mapped_column(String(30), default='')
+
+
 Base.metadata.create_all(engine)
+# Safe additive migration for existing ContractorFlow databases. Never drops or recreates data.
+with engine.begin() as conn:
+    for column, definition in [
+        ('full_name', "VARCHAR(180) NOT NULL DEFAULT ''"),
+        ('verification_code_hash', "VARCHAR(255)"),
+        ('verification_expires_at', "TIMESTAMP"),
+        ('otp_last_sent_at', "TIMESTAMP"),
+        ('otp_window_started_at', "TIMESTAMP"),
+        ('otp_sent_count', "INTEGER NOT NULL DEFAULT 0"),
+        ('otp_attempts', "INTEGER NOT NULL DEFAULT 0"),
+    ]:
+        conn.execute(text(f"ALTER TABLE users ADD COLUMN IF NOT EXISTS {column} {definition}"))
 
 
-def send_brevo_email(recipient: str, otp: str) -> tuple[bool, str]:
-    if not BREVO_API_KEY:
-        return False, "BREVO_API_KEY is missing in Railway Variables."
-    if not EMAIL_FROM:
-        return False, "EMAIL_FROM is missing in Railway Variables."
-    if not BREVO_API_URL.startswith("https://"):
-        return False, "BREVO_API_URL must begin with https://."
+def db():
+    s = SessionLocal()
+    try:
+        yield s
+    finally:
+        s.close()
 
-    match = re.fullmatch(r"\s*(.*?)\s*<([^<>]+)>\s*", EMAIL_FROM)
-    if match:
-        sender_name = match.group(1).strip() or APP_NAME
-        sender_email = match.group(2).strip()
+
+def current_user(request, s):
+    uid = request.session.get('uid')
+    u = s.get(User, uid) if uid else None
+    return u if u and u.active and u.verified else None
+
+
+def require_user(request, s):
+    u = current_user(request, s)
+    if not u:
+        raise HTTPException(401, 'Please sign in with a verified account.')
+    return u
+
+
+def _resolve_smtp_from(smtp_user: str) -> str:
+    """Resolve the verified sender address and optional display name."""
+    candidate = (
+        os.getenv('EMAIL_FROM', '').strip()
+        or os.getenv('SMTP_FROM', '').strip()
+        or smtp_user
+    )
+    display_name, addr = parseaddr(candidate)
+    if not addr:
+        addr = smtp_user
+    sender_name = os.getenv('SMTP_FROM_NAME', '').strip()
+    if sender_name:
+        display_name = sender_name
+    return f"{display_name} <{addr}>" if display_name else addr
+
+
+def _brevo_api_send_message(msg: EmailMessage, recipient: str) -> bool:
+    """Send an EmailMessage through Brevo's HTTPS API (port 443)."""
+    api_key = os.getenv('BREVO_API_KEY', '').strip()
+    api_url = os.getenv(
+        'BREVO_API_URL',
+        'https://api.brevo.com/v3/smtp/email'
+    ).strip()
+    recipient = (recipient or '').strip()
+
+    if not api_key or not recipient:
+        logger.error(
+            "Brevo API configuration incomplete: api_key_configured=%s "
+            "recipient_configured=%s",
+            bool(api_key), bool(recipient)
+        )
+        return False
+
+    # EMAIL_FROM may be either "Name <email@example.com>" or just an address.
+    sender_value = (
+        os.getenv('EMAIL_FROM', '').strip()
+        or os.getenv('SMTP_FROM', '').strip()
+        or os.getenv('SMTP_USER', '').strip()
+    )
+    sender_name, sender_email = parseaddr(sender_value)
+    if not sender_email:
+        logger.error("Brevo API configuration error: EMAIL_FROM is not a valid email address")
+        return False
+
+    # Extract plain-text and HTML alternatives from the EmailMessage.
+    text_content = ''
+    html_content = ''
+    if msg.is_multipart():
+        for part in msg.walk():
+            if part.get_content_maintype() != 'text':
+                continue
+            try:
+                content = part.get_content()
+            except Exception:
+                continue
+            if part.get_content_subtype() == 'html':
+                html_content = content
+            elif part.get_content_subtype() == 'plain':
+                text_content = content
     else:
-        sender_name = APP_NAME
-        sender_email = EMAIL_FROM
-
-    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", sender_email):
-        return False, "EMAIL_FROM is not a valid sender email address."
+        try:
+            content = msg.get_content()
+        except Exception:
+            content = str(msg)
+        if msg.get_content_subtype() == 'html':
+            html_content = content
+        else:
+            text_content = content
 
     payload = {
-        "sender": {"name": sender_name, "email": sender_email},
-        "to": [{"email": recipient}],
-        "subject": f"{APP_NAME} registration test — verification code",
-        "textContent": (
-            f"Your {APP_NAME} test verification code is {otp}. "
-            f"It expires in {OTP_MINUTES} minutes. Do not share this code."
-        ),
-        "htmlContent": (
-            f"<p>Your {escape(APP_NAME)} test verification code is:</p>"
-            f"<h1 style='letter-spacing:6px'>{otp}</h1>"
-            f"<p>It expires in {OTP_MINUTES} minutes. Do not share this code.</p>"
-        ),
+        'sender': {'email': sender_email},
+        'to': [{'email': recipient}],
+        'subject': str(msg.get('Subject', 'ContractorFlow notification')),
     }
-    req = urllib.request.Request(
-        BREVO_API_URL,
-        data=json.dumps(payload).encode("utf-8"),
+    if sender_name:
+        payload['sender']['name'] = sender_name
+    if html_content:
+        payload['htmlContent'] = html_content
+    if text_content:
+        payload['textContent'] = text_content
+    if not html_content and not text_content:
+        payload['textContent'] = 'ContractorFlow notification'
+
+    request = urllib.request.Request(
+        api_url,
+        data=json.dumps(payload).encode('utf-8'),
         headers={
-            "api-key": BREVO_API_KEY,
-            "accept": "application/json",
-            "content-type": "application/json",
+            'api-key': api_key,
+            'accept': 'application/json',
+            'content-type': 'application/json',
         },
-        method="POST",
+        method='POST',
     )
     try:
-        with urllib.request.urlopen(req, timeout=30) as response:
-            response_body = response.read().decode("utf-8", errors="replace")
+        with urllib.request.urlopen(request, timeout=30) as response:
+            response_body = response.read().decode('utf-8', errors='replace')
             if 200 <= response.status < 300:
                 logger.info(
-                    "BREVO_TEST_ACCEPTED status=%s recipient=%s",
+                    "Brevo API accepted email: status=%s recipient=%s",
                     response.status, recipient
                 )
-                return True, f"Brevo accepted the email (HTTP {response.status})."
-            logger.error("BREVO_TEST_UNEXPECTED_STATUS status=%s", response.status)
-            return False, f"Brevo returned unexpected HTTP status {response.status}."
-    except urllib.error.HTTPError as exc:
-        # Brevo's response body is useful for diagnosis; never log the API key or OTP.
-        body = exc.read().decode("utf-8", errors="replace")
-        logger.error("BREVO_TEST_REJECTED status=%s response=%s", exc.code, body[:1200])
-        return False, f"Brevo rejected the request (HTTP {exc.code}): {body[:500]}"
-    except urllib.error.URLError as exc:
-        reason = str(exc.reason)[:300]
-        logger.error("BREVO_TEST_NETWORK_ERROR reason=%s", reason)
-        return False, f"Network error contacting Brevo: {reason}"
-    except Exception as exc:
-        logger.exception("BREVO_TEST_SEND_EXCEPTION type=%s", type(exc).__name__)
-        return False, f"Unexpected email sending error: {type(exc).__name__}."
+                return True
+            logger.error("Brevo API returned unexpected status: %s", response.status)
+            return False
+    except urllib.error.HTTPError as error:
+        # Do not log request headers or API key.
+        response_body = error.read().decode('utf-8', errors='replace')
+        logger.error(
+            "Brevo API rejected email: status=%s response=%s",
+            error.code, response_body[:1000]
+        )
+        return False
+    except Exception as error:
+        logger.exception("Brevo API delivery failed: error=%s", type(error).__name__)
+        return False
 
 
-def page(body: str, title: str = "ContractorFlow Brevo Test") -> HTMLResponse:
-    return HTMLResponse(
-        f"""<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{escape(title)}</title>
-<style>
-body{{font-family:Arial,sans-serif;background:#f3f6fb;margin:0;padding:32px;color:#172033}}
-main{{max-width:520px;margin:30px auto;background:white;padding:28px;border-radius:14px;box-shadow:0 8px 28px #17203312}}
-h1{{font-size:24px;margin-top:0}}label{{display:block;margin:14px 0 6px;font-weight:600}}
-input{{box-sizing:border-box;width:100%;padding:12px;border:1px solid #cbd5e1;border-radius:8px;font-size:16px}}
-button{{margin-top:20px;padding:12px 18px;border:0;border-radius:8px;background:#17365d;color:white;font-size:16px;cursor:pointer}}
-.note{{color:#475569;font-size:13px;line-height:1.5}}.result{{padding:12px;background:#eef5ff;border-radius:8px;line-height:1.5;overflow-wrap:anywhere}}
-</style></head><body><main>{body}</main></body></html>"""
+def _smtp_send_message(msg: EmailMessage, recipient: str) -> bool:
+    """Send using Brevo HTTPS API or a configured SMTP provider."""
+    provider = os.getenv('EMAIL_PROVIDER', 'smtp').strip().lower()
+
+    # IMPORTANT: brevo_api must never enter SMTP configuration validation.
+    if provider in {'brevo_api', 'brevo-api', 'api'}:
+        return _brevo_api_send_message(msg, recipient)
+
+    default_host = 'smtp-relay.brevo.com' if provider == 'brevo' else ''
+    host = os.getenv('SMTP_HOST', default_host).strip()
+    smtp_user = os.getenv('SMTP_USER', '').strip()
+    # Do not strip internal spaces: provider-issued credentials must be used as supplied.
+    smtp_password = os.getenv('SMTP_PASSWORD', '').strip()
+    recipient = recipient.strip()
+
+    if not host or not smtp_user or not smtp_password or not recipient:
+        logger.error(
+            "SMTP configuration incomplete: provider=%s host_configured=%s "
+            "user_configured=%s password_configured=%s recipient_configured=%s",
+            provider, bool(host), bool(smtp_user), bool(smtp_password), bool(recipient),
+        )
+        return False
+
+    from_header = _resolve_smtp_from(smtp_user)
+    if msg.get('From'):
+        msg.replace_header('From', from_header)
+    else:
+        msg['From'] = from_header
+    if msg.get('To'):
+        msg.replace_header('To', recipient)
+    else:
+        msg['To'] = recipient
+
+    try:
+        port = int(os.getenv('SMTP_PORT', '587').strip() or '587')
+    except ValueError:
+        logger.error('SMTP configuration error: SMTP_PORT must be an integer')
+        return False
+
+    use_ssl = os.getenv('SMTP_USE_SSL', 'false').strip().lower() in {'1', 'true', 'yes', 'on'}
+    use_tls = os.getenv('SMTP_USE_TLS', 'true').strip().lower() in {'1', 'true', 'yes', 'on'}
+    context = ssl.create_default_context()
+
+    try:
+        if use_ssl:
+            with smtplib.SMTP_SSL(host, port, timeout=30, context=context) as server:
+                server.ehlo()
+                server.login(smtp_user, smtp_password)
+                refused = server.send_message(msg)
+        else:
+            with smtplib.SMTP(host, port, timeout=30) as server:
+                server.ehlo()
+                if use_tls:
+                    server.starttls(context=context)
+                    server.ehlo()
+                server.login(smtp_user, smtp_password)
+                refused = server.send_message(msg)
+
+        if refused:
+            logger.error('SMTP recipient refused: %s', ', '.join(refused.keys()))
+            return False
+        logger.info('SMTP provider accepted email: provider=%s host=%s recipient=%s', provider, host, recipient)
+        return True
+    except smtplib.SMTPAuthenticationError as error:
+        response = error.smtp_error.decode(errors='replace') if isinstance(error.smtp_error, bytes) else str(error.smtp_error)
+        logger.error('SMTP authentication failed: provider=%s code=%s response=%s', provider, error.smtp_code, response)
+        return False
+    except smtplib.SMTPRecipientsRefused as error:
+        logger.error('SMTP recipient refused: %s', error.recipients)
+        return False
+    except Exception as error:
+        logger.exception('SMTP delivery failed: provider=%s host=%s error=%s', provider, host, type(error).__name__)
+        return False
+
+
+def send_email(to_email, subject, body):
+    """Send a plain-text application email, such as a team invitation."""
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg.set_content(body)
+    return _smtp_send_message(msg, to_email)
+
+
+def generate_otp():
+    return f"{secrets.randbelow(900000) + 100000:06d}"
+
+
+def send_otp_email(to_email, code):
+    """Send the six-digit email-verification code using the configured email provider."""
+    subject = f"{APP_NAME} email verification code"
+    expiry = int(config.AUTH.get("otp_expiry_minutes", 10))
+    body = f"""Welcome to {APP_NAME}.
+
+Your email verification code is: {code}
+
+This code expires in {expiry} minutes. If you did not request this account, you can ignore this email.
+For your security, never share this code with anyone."""
+
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg.set_content(body)
+    msg.add_alternative(
+        f"""<html><body style="font-family:Arial,sans-serif;color:#172033">
+ <div style="max-width:520px;margin:auto;padding:28px;border:1px solid #e5e7eb;border-radius:12px">
+ <h2>{APP_NAME}</h2><p>Use this code to verify your email address:</p>
+ <div style="font-size:32px;letter-spacing:8px;font-weight:bold;padding:18px;background:#f3f6fa;text-align:center">{code}</div>
+ <p>This code expires in {expiry} minutes.</p><p>If you did not request this account, ignore this email. Never share this code.</p>
+ </div></body></html>""",
+        subtype="html",
     )
+    return _smtp_send_message(msg, to_email)
 
 
-@app.get("/", response_class=HTMLResponse)
-def home():
-    return page(
-        "<h1>ContractorFlow Brevo registration test</h1>"
-        "<p>This temporary test app checks OTP generation, Brevo email submission and verification.</p>"
-        "<p><a href='/register'>Open registration test</a></p>"
-        "<p class='note'>Test records are stored in a separate email_registration_tests table.</p>"
-    )
+def issue_otp(u, s):
+    now = datetime.utcnow()
+    cooldown = int(config.AUTH.get("resend_cooldown_seconds", 60))
+    hourly_max = int(config.AUTH.get("max_resends_per_hour", 5))
+    if u.otp_last_sent_at and (now - u.otp_last_sent_at).total_seconds() < cooldown:
+        raise HTTPException(429, f"Please wait {cooldown} seconds before requesting another code.")
+    if not u.otp_window_started_at or (now - u.otp_window_started_at).total_seconds() >= 3600:
+        u.otp_window_started_at = now
+        u.otp_sent_count = 0
+    if (u.otp_sent_count or 0) >= hourly_max:
+        raise HTTPException(429, "Verification resend limit reached. Try again later.")
+    code = generate_otp()
+    u.verification_code_hash = password_hash.hash(code)
+    u.verification_expires_at = now + timedelta(minutes=int(config.AUTH.get("otp_expiry_minutes", 10)))
+    u.otp_last_sent_at = now
+    u.otp_sent_count = (u.otp_sent_count or 0) + 1
+    u.otp_attempts = 0
+    s.commit()
+    return code
 
 
-@app.get("/health")
+def public_base_url(request):
+    configured = (config.PUBLIC_BASE_URL or os.getenv('PUBLIC_BASE_URL', '').strip().rstrip('/'))
+    return configured or str(request.base_url).rstrip('/')
+
+
+def page(request, name, **ctx):
+    return templates.TemplateResponse(name, {'request': request, 'app_name': APP_NAME, 'role_labels': ROLE_LABELS, **ctx})
+
+
+def project_for(s, u, pid):
+    p = s.get(Project, pid)
+    if not p or p.company_id != u.company_id:
+        raise HTTPException(404, 'Project not found')
+    return p
+
+
+@app.get('/health')
 def health():
-    return {
-        "status": "ok",
-        "service": "contractorflow-brevo-registration-test",
-        "brevo_key_configured": bool(BREVO_API_KEY),
-        "sender_configured": bool(EMAIL_FROM),
-    }
+    return {'status': 'ok', 'service': 'contractorflow'}
 
 
-@app.get("/register", response_class=HTMLResponse)
-def register_form():
-    return page(
-        "<h1>Test registration</h1>"
-        "<p class='note'>Enter an email address you can access. A six-digit OTP will be generated and sent using Brevo.</p>"
-        "<form method='post' action='/register'>"
-        "<label>Company name</label><input name='company_name' required maxlength='180'>"
-        "<label>Email address</label><input name='email' type='email' required>"
-        "<button type='submit'>Register and send OTP</button></form>"
+@app.get('/ready')
+def readiness(s: Session = Depends(db)):
+    s.execute(select(1))
+    return {'status': 'ready', 'database': 'connected'}
+
+
+@app.get('/reports/excel')
+def export_excel_report(request: Request, s: Session = Depends(db)):
+    u = require_user(request, s)
+    if not config.FEATURES.get('excel_reports', True):
+        raise HTTPException(404, 'Excel reports are disabled in config.py')
+    wb = Workbook()
+    summary = wb.active
+    summary.title = 'Executive Summary'
+    projects = list(s.scalars(select(Project).where(Project.company_id == u.company_id).order_by(Project.id)))
+    tasks = list(s.scalars(select(Task).where(Task.company_id == u.company_id).order_by(Task.id)))
+    daily = list(s.scalars(select(DailyReport).where(DailyReport.company_id == u.company_id).order_by(DailyReport.id)))
+    changes = list(s.scalars(select(ChangeOrder).where(ChangeOrder.company_id == u.company_id).order_by(ChangeOrder.id)))
+    expenses = list(s.scalars(select(Expense).where(Expense.company_id == u.company_id).order_by(Expense.id)))
+    invoices = list(s.scalars(select(Invoice).where(Invoice.company_id == u.company_id).order_by(Invoice.id)))
+    payments = list(s.scalars(select(Payment).where(Payment.company_id == u.company_id).order_by(Payment.id)))
+    users = list(s.scalars(select(User).where(User.company_id == u.company_id).order_by(User.id)))
+    total_budget = sum(float(p.budget or 0) for p in projects)
+    total_expenses = sum(float(x.amount or 0) for x in expenses)
+    total_invoiced = sum(float(x.amount or 0) for x in invoices)
+    total_paid = sum(float(x.amount or 0) for x in payments)
+    summary_rows = [
+        [config.EXCEL_REPORTS.get('title', 'ContractorFlow Report')],
+        ['Company', s.get(Company, u.company_id).name if s.get(Company, u.company_id) else ''],
+        ['Generated at', datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')],
+        ['Currency', config.CURRENCY_CODE],
+        [],
+        ['Metric', 'Value'],
+        ['Projects', len(projects)],
+        ['Tasks', len(tasks)],
+        ['Daily site reports', len(daily)],
+        ['Change orders', len(changes)],
+        ['Pending change orders', sum(1 for x in changes if x.status == 'pending')],
+        ['Total project budgets', total_budget],
+        ['Total expenses', total_expenses],
+        ['Total invoiced', total_invoiced],
+        ['Payments received', total_paid],
+        ['Outstanding invoices', max(0, total_invoiced - total_paid)],
+        ['Team members', len(users)],
+    ]
+    for row in summary_rows:
+        summary.append(row)
+
+    def add_sheet(title, headers, rows):
+        ws = wb.create_sheet(title)
+        ws.append(headers)
+        for row in rows:
+            ws.append(list(row))
+        if config.EXCEL_REPORTS.get('freeze_headers', True):
+            ws.freeze_panes = 'A2'
+        if config.EXCEL_REPORTS.get('auto_filter', True) and ws.max_row > 1:
+            ws.auto_filter.ref = ws.dimensions
+        return ws
+
+    add_sheet('Projects', ['ID', 'Project', 'Client', 'Address', 'Budget', 'Status', 'Start Date', 'End Date', 'Created At'],
+              [(p.id, p.name, p.client, p.address, p.budget, p.status, p.start_date, p.end_date, p.created_at.strftime('%Y-%m-%d') if p.created_at else '') for p in projects])
+    add_sheet('Tasks', ['ID', 'Project ID', 'Title', 'Description', 'Status', 'Created By', 'Assigned To', 'Created At'],
+              [(t.id, t.project_id, t.title, t.description, t.status, t.created_by, t.assigned_to, t.created_at.strftime('%Y-%m-%d') if t.created_at else '') for t in tasks])
+    add_sheet('Daily Reports', ['ID', 'Project ID', 'Date', 'Weather', 'Work Completed', 'Labour Hours', 'Materials', 'Equipment', 'Attachment'],
+              [(x.id, x.project_id, x.report_date, x.weather, x.work_done, x.labor_hours, x.materials, x.equipment, x.photo_name) for x in daily])
+    add_sheet('Change Orders', ['ID', 'Project ID', 'Title', 'Details', 'Amount', 'Status', 'Created At'],
+              [(x.id, x.project_id, x.title, x.details, x.amount, x.status, x.created_at.strftime('%Y-%m-%d') if x.created_at else '') for x in changes])
+    add_sheet('Expenses', ['ID', 'Project ID', 'Category', 'Description', 'Amount', 'Date'],
+              [(x.id, x.project_id, x.category, x.description, x.amount, x.expense_date) for x in expenses])
+    add_sheet('Invoices', ['ID', 'Project ID', 'Invoice Number', 'Description', 'Amount', 'Due Date', 'Status', 'Created At'],
+              [(x.id, x.project_id, x.invoice_number, x.description, x.amount, x.due_date, x.status, x.created_at.strftime('%Y-%m-%d') if x.created_at else '') for x in invoices])
+    add_sheet('Payments', ['ID', 'Invoice ID', 'Amount', 'Paid Date', 'Method', 'Note'],
+              [(x.id, x.invoice_id, x.amount, x.paid_date, x.method, x.note) for x in payments])
+    if config.EXCEL_REPORTS.get('include_team', True):
+        add_sheet('Team', ['ID', 'Email', 'Role', 'Verified', 'Active', 'Joined'],
+                  [(x.id, x.email, ROLE_LABELS.get(x.role, x.role), bool(x.verified), bool(x.active), x.created_at.strftime('%Y-%m-%d') if x.created_at else '') for x in users])
+    for ws in wb.worksheets:
+        ws.sheet_view.showGridLines = False
+        for cell in ws[1]:
+            cell.font = Font(bold=True, color='FFFFFF', size=12)
+            cell.fill = PatternFill('solid', fgColor='17365D')
+            cell.alignment = Alignment(vertical='center', wrap_text=True)
+        ws.row_dimensions[1].height = 24
+        for col in ws.columns:
+            letter = get_column_letter(col[0].column)
+            max_len = max((len(str(c.value)) if c.value is not None else 0) for c in col)
+            ws.column_dimensions[letter].width = min(max(max_len + 2, 12), 48)
+            for cell in col[1:]:
+                cell.alignment = Alignment(vertical='top', wrap_text=True)
+        if ws.title == 'Executive Summary':
+            for cell in ws[1]:
+                cell.font = Font(bold=True, size=16, color='FFFFFF')
+                cell.fill = PatternFill('solid', fgColor='17365D')
+            for row in range(7, ws.max_row + 1):
+                ws.cell(row, 1).font = Font(bold=True, color='17365D')
+        if ws.max_row > 1 and ws.title != 'Executive Summary':
+            ws.auto_filter.ref = ws.dimensions
+    output = BytesIO()
+    wb.save(output)
+    output.seek(0)
+    from fastapi.responses import StreamingResponse
+    filename = 'contractorflow-report-' + datetime.utcnow().strftime('%Y%m%d-%H%M%S') + '.xlsx'
+    return StreamingResponse(
+        output,
+        media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        headers={'Content-Disposition': f'attachment; filename="{filename}"'},
     )
 
 
-@app.post("/register", response_class=HTMLResponse)
-def register(company_name: str = Form(...), email: str = Form(...)):
-    company_name = company_name.strip()
+@app.get('/', response_class=HTMLResponse)
+def home(request: Request, s: Session = Depends(db)):
+    if current_user(request, s):
+        return RedirectResponse('/dashboard', 303)
+    return page(request, 'home.html')
+
+
+@app.get('/register', response_class=HTMLResponse)
+def register_page(request: Request):
+    return page(request, 'register.html', error=None)
+
+
+@app.post('/register', response_class=HTMLResponse)
+def register(
+    request: Request,
+    company_name: str = Form(''),
+    email: str = Form(...),
+    password: str = Form(...),
+    full_name: str = Form(''),
+    company: str = Form(''),
+    s: Session = Depends(db),
+):
     email = email.strip().lower()
+    company_name = (company_name or company).strip()
+    full_name = full_name.strip()
     if not company_name:
-        return page("<h1>Registration failed</h1><p>Company name is required.</p><a href='/register'>Back</a>")
+        return page(request, 'register.html', error='Enter your company name.')
     if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
-        return page("<h1>Registration failed</h1><p>Enter a valid email address.</p><a href='/register'>Back</a>")
-
-    otp = f"{secrets.randbelow(900000) + 100000:06d}"
-    db = SessionLocal()
+        return page(request, 'register.html', error='Enter a valid email address.')
+    if len(password) < int(config.AUTH.get("password_min_length", 8)):
+        return page(request, 'register.html', error=f"Use a password with at least {config.AUTH.get('password_min_length', 8)} characters.")
+    existing = s.scalar(select(User).where(func.lower(User.email) == email))
+    if existing:
+        if not existing.verified and existing.active:
+            try:
+                code = issue_otp(existing, s)
+            except HTTPException as e:
+                return page(request, 'verify_email.html', email=email, error=str(e.detail), notice=None)
+            if send_otp_email(email, code):
+                logger.info("Verification OTP resent for existing pending account.")
+                return RedirectResponse('/verify-email?email=' + email, 303)
+            logger.error("OTP resend failed for existing pending account.")
+            return page(request, 'verify_email.html', email=email, error='Email delivery failed. Check the configured email provider and try Resend code.', notice=None)
+        return page(request, 'register.html', error='This email is already registered. Please sign in.')
+    c = Company(name=company_name)
+    s.add(c)
+    s.flush()
+    u = User(
+        company_id=c.id,
+        email=email,
+        password_hash=password_hash.hash(password),
+        role='owner_admin',
+        verified=False,
+        active=True,
+        full_name=full_name,
+    )
+    s.add(u)
+    s.flush()
     try:
-        row = EmailRegistrationTest(
+        code = issue_otp(u, s)
+    except HTTPException as e:
+        s.rollback()
+        return page(request, 'register.html', error=e.detail)
+    sent = send_otp_email(email, code)
+    if not sent:
+        return page(
+            request,
+            'message.html',
+            title='Email delivery failed',
+            message='Your account is pending verification, but the email provider did not accept the message. Check the email provider settings and use Resend code.',
+            extra='',
             email=email,
-            company_name=company_name,
-            otp_hash=password_hash.hash(otp + OTP_PEPPER),
-            expires_at=datetime.utcnow() + timedelta(minutes=OTP_MINUTES),
         )
-        db.add(row)
-        db.commit()
-        db.refresh(row)
-
-        logger.info("TEST_OTP_GENERATED registration_id=%s recipient=%s", row.id, email)
-        sent, detail = send_brevo_email(email, otp)
-        if not sent:
-            logger.error(
-                "TEST_REGISTRATION_EMAIL_FAILED registration_id=%s recipient=%s detail=%s",
-                row.id, email, detail
-            )
-            return page(
-                "<h1>Email sending failed</h1>"
-                f"<div class='result'>{escape(detail)}</div>"
-                "<p>Your test record was saved, but email was not accepted. Check Railway logs.</p>"
-                "<a href='/register'>Try again</a>"
-            )
-        logger.info("TEST_REGISTRATION_EMAIL_ACCEPTED registration_id=%s recipient=%s", row.id, email)
-        return page(
-            "<h1>OTP email accepted by Brevo</h1>"
-            f"<div class='result'>{escape(detail)}</div>"
-            "<p>Check your inbox and spam folder. Enter the six-digit code below.</p>"
-            "<form method='post' action='/verify-email'>"
-            f"<input type='hidden' name='registration_id' value='{row.id}'>"
-            "<label>Six-digit verification code</label>"
-            "<input name='code' inputmode='numeric' pattern='[0-9]{6}' minlength='6' maxlength='6' required>"
-            "<button type='submit'>Verify email</button></form>"
-        )
-    finally:
-        db.close()
+    return RedirectResponse('/verify-email?email=' + email, 303)
 
 
-@app.post("/verify-email", response_class=HTMLResponse)
-def verify_email(registration_id: int = Form(...), code: str = Form(...)):
-    if not re.fullmatch(r"\d{6}", code.strip()):
-        return page("<h1>Verification failed</h1><p>Enter a six-digit code.</p>")
-    db = SessionLocal()
+@app.get('/verify-email', response_class=HTMLResponse)
+def verify_email_page(request: Request, email: str = ''):
+    return page(request, 'verify_email.html', email=email, error=None, notice=None)
+
+
+@app.post('/verify-email', response_class=HTMLResponse)
+def verify_email_form(request: Request, email: str = Form(...), code: str = Form(...), s: Session = Depends(db)):
+    email = email.strip().lower()
+    code = code.strip()
+    u = s.scalar(select(User).where(func.lower(User.email) == email, User.active == True))
+    if not u:
+        return page(request, 'verify_email.html', email=email, error='Unable to verify this account. Check the email address or register again.', notice=None)
+    if u.verified:
+        return page(request, 'message.html', title='Already verified', message='This email address is already verified. You can sign in.', extra='')
+    if not re.fullmatch(r"\d{6}", code):
+        return page(request, 'verify_email.html', email=email, error='Enter the six-digit code.', notice=None)
+    if not u.verification_code_hash or not u.verification_expires_at or u.verification_expires_at < datetime.utcnow():
+        return page(request, 'verify_email.html', email=email, error='This code has expired. Request a new code.', notice=None)
+    max_attempts = int(config.AUTH.get("max_otp_attempts", 5))
+    if (u.otp_attempts or 0) >= max_attempts:
+        return page(request, 'verify_email.html', email=email, error='Too many incorrect attempts. Request a new code.', notice=None)
+    if not password_hash.verify(code, u.verification_code_hash):
+        u.otp_attempts = (u.otp_attempts or 0) + 1
+        s.commit()
+        return page(request, 'verify_email.html', email=email, error='Incorrect verification code.', notice=None)
+    u.verified = True
+    u.verification_code_hash = None
+    u.verification_expires_at = None
+    u.otp_attempts = 0
+    u.verify_token = None
+    u.verify_expires = None
+    s.commit()
+    return page(request, 'message.html', title='Registration successful', message='Your email is verified and your ContractorFlow account is registered. You can now sign in.', extra='')
+
+
+@app.post('/resend-verification', response_class=HTMLResponse)
+def resend_verification(request: Request, email: str = Form(...), s: Session = Depends(db)):
+    email = email.strip().lower()
+    u = s.scalar(select(User).where(func.lower(User.email) == email, User.active == True))
+    generic = 'If an active, unverified account exists for this email, a new verification code will be sent.'
+    if not u or u.verified:
+        return page(request, 'message.html', title='Check your email', message=generic, extra='')
     try:
-        row = db.get(EmailRegistrationTest, registration_id)
-        if not row:
-            return page("<h1>Verification failed</h1><p>Test registration not found.</p>")
-        if row.verified_at:
-            return page("<h1>Already verified</h1><p>This test email has already been verified.</p>")
-        if row.expires_at < datetime.utcnow():
-            return page("<h1>Code expired</h1><p>Register again to generate a new code.</p>")
-        if not password_hash.verify(code.strip() + OTP_PEPPER, row.otp_hash):
-            return page("<h1>Incorrect code</h1><p>The code did not match. Try again.</p>")
-        row.verified_at = datetime.utcnow()
-        db.commit()
-        logger.info("TEST_EMAIL_VERIFIED registration_id=%s recipient=%s", row.id, row.email)
-        return page(
-            "<h1>Registration test successful</h1>"
-            f"<p>Email verified for <strong>{escape(row.email)}</strong>.</p>"
-            "<p>Brevo email submission and six-digit OTP verification both worked.</p>"
-        )
-    finally:
-        db.close()
+        code = issue_otp(u, s)
+    except HTTPException as e:
+        return page(request, 'verify_email.html', email=email, error=str(e.detail), notice=None)
+    if send_otp_email(email, code):
+        return page(request, 'verify_email.html', email=email, error=None, notice='A new six-digit code has been sent.')
+    return page(request, 'verify_email.html', email=email, error='Email delivery failed. Check the configured email provider and try again.', notice=None)
+
+
+# Versioned JSON API for mobile/web clients. Codes are never returned by these endpoints.
+from pydantic import BaseModel, EmailStr, Field
+
+
+class RegisterPayload(BaseModel):
+    full_name: str = Field(default="", max_length=180)
+    email: EmailStr
+    password: str = Field(min_length=8, max_length=128)
+    company_name: str = Field(min_length=1, max_length=180)
+
+
+class VerifyPayload(BaseModel):
+    email: EmailStr
+    code: str = Field(pattern=r"^\d{6}$")
+
+
+class ResendPayload(BaseModel):
+    email: EmailStr
+
+
+@app.post('/api/v1/auth/register')
+def api_register(payload: RegisterPayload, s: Session = Depends(db)):
+    email = str(payload.email).lower()
+    if s.scalar(select(User).where(func.lower(User.email) == email)):
+        raise HTTPException(409, "Email is already registered or pending verification.")
+    c = Company(name=payload.company_name.strip())
+    s.add(c)
+    s.flush()
+    u = User(company_id=c.id, email=email, password_hash=password_hash.hash(payload.password), role='owner_admin', verified=False, full_name=payload.full_name.strip())
+    s.add(u)
+    s.flush()
+    code = issue_otp(u, s)
+    if not send_otp_email(email, code):
+        raise HTTPException(503, "Email delivery failed. Check the configured email provider and request a new code.")
+    return {"message": "Verification code sent. Complete email verification to activate your account.", "email": email}
+
+
+@app.post('/api/v1/auth/verify-email')
+def api_verify(payload: VerifyPayload, s: Session = Depends(db)):
+    u = s.scalar(select(User).where(func.lower(User.email) == str(payload.email).lower()))
+    if not u:
+        raise HTTPException(400, "Invalid email or verification code.")
+    if u.verified:
+        raise HTTPException(409, "Email is already verified.")
+    if not u.verification_code_hash or not u.verification_expires_at or u.verification_expires_at < datetime.utcnow():
+        raise HTTPException(400, "Verification code expired. Request a new code.")
+    if (u.otp_attempts or 0) >= int(config.AUTH.get("max_otp_attempts", 5)):
+        raise HTTPException(429, "Too many incorrect attempts. Request a new code.")
+    if not password_hash.verify(payload.code, u.verification_code_hash):
+        u.otp_attempts = (u.otp_attempts or 0) + 1
+        s.commit()
+        raise HTTPException(400, "Invalid verification code.")
+    u.verified = True
+    u.verification_code_hash = None
+    u.verification_expires_at = None
+    u.otp_attempts = 0
+    s.commit()
+    return {"message": "User registered successfully", "is_verified": True}
+
+
+@app.post('/api/v1/auth/resend-verification')
+def api_resend(payload: ResendPayload, s: Session = Depends(db)):
+    email = str(payload.email).lower()
+    u = s.scalar(select(User).where(func.lower(User.email) == email))
+    generic = {"message": "If an active, unverified account exists, a new verification code will be sent."}
+    if not u or u.verified:
+        return generic
+    code = issue_otp(u, s)
+    if not send_otp_email(email, code):
+        raise HTTPException(503, "Email delivery failed. Check the configured email provider settings.")
+    return generic
+
+
+@app.get('/login', response_class=HTMLResponse)
+def login_page(request: Request):
+    return page(request, 'login.html', error=None)
+
+
+@app.post('/login')
+def login(request: Request, email: str = Form(...), password: str = Form(...), s: Session = Depends(db)):
+    u = s.scalar(select(User).where(User.email == email.strip().lower()))
+    if not u or not password_hash.verify(password, u.password_hash):
+        return page(request, 'login.html', error='Incorrect email or password.')
+    if not u.active:
+        return page(request, 'login.html', error='Your account is disabled.')
+    if not u.verified:
+        return page(request, 'login.html', error='Please verify your email before signing in.')
+    request.session.clear()
+    request.session['uid'] = u.id
+    return RedirectResponse('/dashboard', 303)
+
+
+@app.post('/logout')
+def logout(request: Request):
+    request.session.clear()
+    return RedirectResponse('/', 303)
+
+
+@app.get('/dashboard', response_class=HTMLResponse)
+def dashboard(request: Request, s: Session = Depends(db)):
+    u = require_user(request, s)
+    projects = list(s.scalars(select(Project).where(Project.company_id == u.company_id).order_by(Project.id.desc())))
+    users = list(s.scalars(select(User).where(User.company_id == u.company_id, User.active == True)))
+    totals = {
+        'projects': len(projects),
+        'tasks': s.scalar(select(func.count(Task.id)).where(Task.company_id == u.company_id)) or 0,
+        'reports': s.scalar(select(func.count(DailyReport.id)).where(DailyReport.company_id == u.company_id)) or 0,
+        'pending': s.scalar(select(func.count(ChangeOrder.id)).where(ChangeOrder.company_id == u.company_id, ChangeOrder.status == 'pending')) or 0,
+        'invoiced': s.scalar(select(func.coalesce(func.sum(Invoice.amount), 0)).where(Invoice.company_id == u.company_id)) or 0,
+        'expenses': s.scalar(select(func.coalesce(func.sum(Expense.amount), 0)).where(Expense.company_id == u.company_id)) or 0,
+    }
+    tasks = list(s.scalars(select(Task).where(Task.company_id == u.company_id).order_by(Task.id.desc()).limit(8)))
+    return page(request, 'dashboard.html', user=u, projects=projects, users=users, tasks=tasks, totals=totals, roles=ROLES)
+
+
+@app.post('/projects')
+def add_project(request: Request, name: str = Form(...), client: str = Form(''), address: str = Form(''), budget: float = Form(0), start_date: str = Form(''), end_date: str = Form(''), s: Session = Depends(db)):
+    u = require_user(request, s)
+    if u.role not in ['owner_admin', 'operations_manager', 'project_manager']:
+        raise HTTPException(403, 'Not permitted')
+    s.add(Project(company_id=u.company_id, name=name.strip(), client=client, address=address, budget=budget, start_date=start_date, end_date=end_date))
+    s.commit()
+    return RedirectResponse('/dashboard', 303)
+
+
+@app.post('/tasks')
+def create_task(request: Request, title: str = Form(...), description: str = Form(''), assigned_to: str = Form(''), project_id: str = Form(''), s: Session = Depends(db)):
+    u = require_user(request, s)
+    if u.role not in ['owner_admin', 'operations_manager', 'project_manager']:
+        raise HTTPException(403, 'Not permitted')
+    assignee = int(assigned_to) if assigned_to else None
+    if assignee and (not s.get(User, assignee) or s.get(User, assignee).company_id != u.company_id):
+        raise HTTPException(400, 'Invalid assignee')
+    pid = int(project_id) if project_id else None
+    if pid:
+        project_for(s, u, pid)
+    s.add(Task(company_id=u.company_id, created_by=u.id, assigned_to=assignee, project_id=pid, title=title, description=description))
+    s.commit()
+    return RedirectResponse('/dashboard', 303)
+
+
+@app.post('/tasks/{tid}/status')
+def task_status(tid: int, request: Request, status: str = Form(...), s: Session = Depends(db)):
+    u = require_user(request, s)
+    t = s.get(Task, tid)
+    if not t or t.company_id != u.company_id:
+        raise HTTPException(404, 'Task not found')
+    t.status = status.strip()
+    s.commit()
+    return RedirectResponse('/dashboard', 303)
