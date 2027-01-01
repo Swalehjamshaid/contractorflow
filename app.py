@@ -204,8 +204,6 @@ class Expense(Base):
     expense_date: Mapped[str] = mapped_column(String(30), default='')
 
 
-Base.metadata.create_all(engine)
-
 # Safe, additive schema repair for databases created by earlier ContractorFlow
 # versions. create_all() creates missing tables but does not add columns to
 # existing tables. This migration adds only missing model columns; it never
@@ -239,6 +237,10 @@ class AIWorkDraft(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     reviewed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
 
+
+# Create tables only after every SQLAlchemy model has been declared.
+# This ensures ai_work_drafts is included on a fresh database.
+Base.metadata.create_all(engine)
 
 
 def _repair_existing_schema():
