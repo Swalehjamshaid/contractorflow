@@ -153,6 +153,28 @@ class WorkPackage(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
+class ProjectAIPlanItem(Base):
+    """Groq-generated construction stage/subtask, saved as draft until approved."""
+    __tablename__ = 'project_ai_plan_items'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    company_id: Mapped[int] = mapped_column(ForeignKey('companies.id'), index=True)
+    project_id: Mapped[int] = mapped_column(ForeignKey('projects.id'), index=True)
+    parent_id: Mapped[Optional[int]] = mapped_column(ForeignKey('project_ai_plan_items.id'), nullable=True, index=True)
+    created_by: Mapped[int] = mapped_column(ForeignKey('users.id'))
+    item_type: Mapped[str] = mapped_column(String(20), default='stage')
+    title: Mapped[str] = mapped_column(String(220))
+    description: Mapped[str] = mapped_column(Text, default='')
+    cost_category: Mapped[str] = mapped_column(String(60), default='other')
+    quantity: Mapped[float] = mapped_column(Float, default=0)
+    unit: Mapped[str] = mapped_column(String(30), default='LS')
+    unit_cost: Mapped[float] = mapped_column(Float, default=0)
+    estimated_cost: Mapped[float] = mapped_column(Float, default=0)
+    subcontractor: Mapped[str] = mapped_column(String(180), default='')
+    linked_task_id: Mapped[Optional[int]] = mapped_column(ForeignKey('tasks.id'), nullable=True, index=True)
+    status: Mapped[str] = mapped_column(String(30), default='draft')
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
 class ProjectDocument(Base):
     __tablename__ = 'project_documents'
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -1210,8 +1232,10 @@ def project_detail(pid: int, request: Request, s: Session = Depends(db)):
     progress = round((completed / len(tasks)) * 100) if tasks else 0
     spent = sum(float(x.amount or 0) for x in expenses)
     invoiced = sum(float(x.amount or 0) for x in invoices)
-    # Legacy production databases may store either ownership key as TEXT while newer ORM models use INTEGER. Cast both sides to text so the workspace can load without a destructive schema migration.
-    documents = list(s.scalars(select(ProjectDocument).where(cast(ProjectDocument.company_id, String) == str(u.company_id), cast(ProjectDocument.project_id, String) == str(pid)).order_by(ProjectDocument.id.desc())))
+    documents = list(s.scalars(select(ProjectDocument).where(cast(ProjectDocument.company_id, String) == str(u.company_id), ProjectDocument.project_id == pid).order_by(ProjectDocument.id.desc())))
+    ai_plan_stages = list(s.scalars(select(ProjectAIPlanItem).where(ProjectAIPlanItem.company_id == u.company_id, ProjectAIPlanItem.project_id == pid, ProjectAIPlanItem.item_type == 'stage').order_by(ProjectAIPlanItem.id)))
+    ai_plan_children = list(s.scalars(select(ProjectAIPlanItem).where(ProjectAIPlanItem.company_id == u.company_id, ProjectAIPlanItem.project_id == pid, ProjectAIPlanItem.item_type == 'subtask').order_by(ProjectAIPlanItem.id)))
+    ai_plan_map = {stage.id: [x for x in ai_plan_children if x.parent_id == stage.id] for stage in ai_plan_stages}
     task_revenue = sum(float(t.revenue or 0) for t in tasks)
     task_budget_cost = sum(float(t.budget_cost or 0) for t in tasks)
     task_actual_cost = sum(float(t.actual_cost or 0) for t in tasks)
@@ -1228,7 +1252,7 @@ def project_detail(pid: int, request: Request, s: Session = Depends(db)):
         paid += invoice_paid
         invoice_balances.append({'invoice': inv, 'paid': invoice_paid, 'balance': max(float(inv.amount or 0) - invoice_paid, 0)})
     # Render the project workspace with only records belonging to this project.
-    return page(request, 'project_detail.html', user=u, project=p, tasks=tasks, work_packages=work_packages, line_revenue=line_revenue, line_cost=line_cost, total_profit_loss=total_profit_loss, line_margin=line_margin, reports=reports, changes=changes, expenses=expenses, invoices=invoices, invoice_balances=invoice_balances, documents=documents, progress=progress, completed=completed, task_count=len(tasks), spent=spent, invoiced=invoiced, paid=paid, outstanding=max(invoiced-paid, 0), task_revenue=task_revenue, task_budget_cost=task_budget_cost, task_actual_cost=task_actual_cost, task_committed_cost=task_committed_cost, task_profit=task_profit, project_entries=project_entries, estimate_entries=estimate_entries, project_estimates=project_estimates, estimate_totals=estimate_totals, procurement_entries=procurement_entries, workforce_entries=workforce_entries, title='Project details', can_manage=u.role in ['owner_admin','operations_manager','project_manager'])
+    return page(request, 'project_detail.html', user=u, project=p, tasks=tasks, work_packages=work_packages, line_revenue=line_revenue, line_cost=line_cost, total_profit_loss=total_profit_loss, line_margin=line_margin, reports=reports, changes=changes, expenses=expenses, invoices=invoices, invoice_balances=invoice_balances, documents=documents, progress=progress, completed=completed, task_count=len(tasks), spent=spent, invoiced=invoiced, paid=paid, outstanding=max(invoiced-paid, 0), task_revenue=task_revenue, task_budget_cost=task_budget_cost, task_actual_cost=task_actual_cost, task_committed_cost=task_committed_cost, task_profit=task_profit, project_entries=project_entries, estimate_entries=estimate_entries, project_estimates=project_estimates, estimate_totals=estimate_totals, procurement_entries=procurement_entries, workforce_entries=workforce_entries, ai_plan_stages=ai_plan_stages, ai_plan_map=ai_plan_map, title='Project details', can_manage=u.role in ['owner_admin','operations_manager','project_manager'])
 
 
 
@@ -1359,6 +1383,166 @@ def print_project_estimate(pid: int, estimate_id: int, request: Request, s: Sess
     markup = (direct_cost + contingency) * Decimal(str(estimate.markup_pct or 0)) / Decimal('100')
     return page(request, 'estimate_print.html', user=u, project=project, estimate=estimate,
         direct_cost=direct_cost, contingency=contingency, markup=markup, total=direct_cost+contingency+markup)
+
+
+@app.post('/projects/{pid}/ai-plan/generate')
+def generate_project_ai_plan(
+    pid: int, request: Request, task_name: str = Form(...),
+    project_scope: str = Form(''), s: Session = Depends(db)
+):
+    u = require_user(request, s)
+    if u.role not in ['owner_admin', 'operations_manager', 'project_manager']:
+        raise HTTPException(403, 'Not permitted')
+    p = project_for(s, u, pid)
+    task_name = task_name.strip()
+    if not task_name:
+        raise HTTPException(400, 'Enter a task or construction work name.')
+    prompt = f'''You are a US construction project planner. Create a practical work breakdown structure for this project.
+Project: {p.name}
+Project location: {p.address or 'Not specified'}
+Project budget: USD {p.budget or 0}
+Requested task / work package: {task_name}
+Additional scope: {project_scope[:5000]}
+Return ONLY valid JSON with this schema:
+{{"stages":[{{"title":"...","description":"...","subtasks":[{{"title":"...","description":"...","cost_category":"materials|labor|equipment|subcontractor|permits|other","quantity":1,"unit":"LS","unit_cost":0,"estimated_cost":0,"suggested_subcontractor_trade":"..."}}]}}]}}
+Create 3-8 logical stages and 2-6 actionable subtasks per stage. For construction work, include dependencies/order, inspections or safety checks where relevant. Use realistic USD planning allowances only when defensible; otherwise set quantity, unit_cost and estimated_cost to 0 and explain missing inputs in description. Do not claim estimates are verified quotes. Do not invent actual vendor names. Return concise content.'''
+    try:
+        raw, model = _groq_chat_completion([{'role':'system','content':'Return valid JSON only. Do not use markdown fences.'},{'role':'user','content':prompt}], max_tokens=5000, temperature=0.15)
+        cleaned = re.sub(r'^```(?:json)?\s*|\s*```$', '', raw.strip(), flags=re.I)
+        data = json.loads(cleaned)
+        stages = data.get('stages') or []
+        if not stages or len(stages) > 12:
+            raise ValueError('AI returned an invalid number of stages.')
+        created = []
+        for stage in stages:
+            title = str(stage.get('title','')).strip()[:220]
+            if not title: continue
+            parent = ProjectAIPlanItem(company_id=u.company_id, project_id=pid, created_by=u.id,
+                item_type='stage', title=title, description=str(stage.get('description',''))[:5000], status='draft')
+            s.add(parent); s.flush(); created.append(parent)
+            for sub in (stage.get('subtasks') or [])[:10]:
+                sub_title = str(sub.get('title','')).strip()[:220]
+                if not sub_title: continue
+                qty = max(float(sub.get('quantity') or 0), 0)
+                unit_cost = max(float(sub.get('unit_cost') or 0), 0)
+                estimated = max(float(sub.get('estimated_cost') or qty*unit_cost), 0)
+                s.add(ProjectAIPlanItem(company_id=u.company_id, project_id=pid, parent_id=parent.id,
+                    created_by=u.id, item_type='subtask', title=sub_title,
+                    description=(str(sub.get('description','')) + (' | Suggested trade: '+str(sub.get('suggested_subcontractor_trade','')) if sub.get('suggested_subcontractor_trade') else ''))[:5000],
+                    cost_category=str(sub.get('cost_category','other'))[:60], quantity=qty,
+                    unit=str(sub.get('unit','LS'))[:30], unit_cost=unit_cost, estimated_cost=estimated,
+                    subcontractor='', status='draft'))
+        s.commit()
+        request.session['notice'] = f'Groq {model} generated {len(created)} construction stages. Review and approve the draft.'
+    except Exception as exc:
+        s.rollback()
+        logger.exception('Groq project plan generation failed for project %s', pid)
+        request.session['notice'] = f'AI plan was not saved: {str(exc)[:220]}'
+    return RedirectResponse(f'/projects/{pid}#ai-task-planner', 303)
+
+
+@app.post('/projects/{pid}/ai-plan/{plan_id}/approve')
+def approve_project_ai_plan(pid: int, plan_id: int, request: Request, s: Session = Depends(db)):
+    u = require_user(request, s)
+    if u.role not in ['owner_admin', 'operations_manager', 'project_manager']:
+        raise HTTPException(403, 'Not permitted')
+    project_for(s, u, pid)
+    items = list(s.scalars(select(ProjectAIPlanItem).where(
+        ProjectAIPlanItem.company_id == u.company_id, ProjectAIPlanItem.project_id == pid,
+        (ProjectAIPlanItem.id == plan_id) | (ProjectAIPlanItem.parent_id == plan_id))))
+    if not items or not any(x.id == plan_id and x.item_type == 'stage' for x in items):
+        raise HTTPException(404, 'AI plan stage not found')
+    stage = next(x for x in items if x.id == plan_id)
+    for item in items:
+        item.status = 'approved'
+        if item.item_type == 'subtask' and not item.linked_task_id:
+            linked = Task(company_id=u.company_id, project_id=pid, created_by=u.id,
+                title=item.title[:200], description=(item.description or '')[:5000],
+                budget_cost=max(float(item.estimated_cost or 0), 0), status='open')
+            s.add(linked); s.flush(); item.linked_task_id = linked.id
+    s.commit()
+    request.session['notice'] = 'AI-generated stage and subtasks approved and added to the project task register.'
+    return RedirectResponse(f'/projects/{pid}#ai-task-planner', 303)
+
+
+@app.post('/projects/{pid}/ai-plan-items/{item_id}/assign')
+def assign_ai_plan_subcontractor(pid: int, item_id: int, request: Request,
+                                  subcontractor: str = Form(''), s: Session = Depends(db)):
+    u = require_user(request, s)
+    if u.role not in ['owner_admin', 'operations_manager', 'project_manager']:
+        raise HTTPException(403, 'Not permitted')
+    project_for(s, u, pid)
+    item = s.scalar(select(ProjectAIPlanItem).where(ProjectAIPlanItem.id == item_id,
+        ProjectAIPlanItem.company_id == u.company_id, ProjectAIPlanItem.project_id == pid))
+    if not item: raise HTTPException(404, 'Plan item not found')
+    item.subcontractor = subcontractor.strip()[:180]
+    s.commit()
+    return RedirectResponse(f'/projects/{pid}#ai-task-planner', 303)
+
+
+@app.post('/projects/{pid}/ai-plan-items/{item_id}/delete')
+def delete_ai_plan_item(pid: int, item_id: int, request: Request, s: Session = Depends(db)):
+    u = require_user(request, s)
+    if u.role not in ['owner_admin', 'operations_manager', 'project_manager']:
+        raise HTTPException(403, 'Not permitted')
+    project_for(s, u, pid)
+    item = s.scalar(select(ProjectAIPlanItem).where(ProjectAIPlanItem.id == item_id,
+        ProjectAIPlanItem.company_id == u.company_id, ProjectAIPlanItem.project_id == pid))
+    if not item: raise HTTPException(404, 'Plan item not found')
+    children = list(s.scalars(select(ProjectAIPlanItem).where(ProjectAIPlanItem.parent_id == item.id,
+        ProjectAIPlanItem.company_id == u.company_id, ProjectAIPlanItem.project_id == pid)))
+    for child in children: s.delete(child)
+    s.delete(item); s.commit()
+    return RedirectResponse(f'/projects/{pid}#ai-task-planner', 303)
+
+
+@app.post('/projects/{pid}/ai-contract-delete-review')
+def ai_contract_delete_review(pid: int, request: Request, instruction: str = Form(...), s: Session = Depends(db)):
+    u = require_user(request, s)
+    if u.role not in ['owner_admin', 'operations_manager', 'project_manager']:
+        raise HTTPException(403, 'Not permitted')
+    p = project_for(s, u, pid)
+    docs = list(s.scalars(select(ProjectDocument).where(
+        cast(ProjectDocument.company_id, String) == str(u.company_id), ProjectDocument.project_id == pid,
+        ProjectDocument.document_type.in_(['customer_contract','subcontractor_agreement']))))
+    if not docs:
+        return page(request, 'message.html', title='No contracts found', message='There are no customer or subcontractor contract documents in this project.', user=u)
+    allowed = [{'id': d.id, 'filename': d.filename, 'type': d.document_type, 'summary': (d.ai_summary or '')[:600]} for d in docs]
+    prompt = 'Select a contract document matching the user request from this exact list. Never select anything outside the list. Return JSON only: {"document_id": integer or null, "reason": "..."}. If ambiguous, return null.\nUSER REQUEST: '+instruction[:1000]+'\nDOCUMENTS: '+json.dumps(allowed)
+    try:
+        raw, _ = _groq_chat_completion([{'role':'system','content':'You identify documents only. Never authorize or execute deletion. Return JSON only.'},{'role':'user','content':prompt}], max_tokens=500, temperature=0)
+        match = re.search(r'\{.*\}', raw, re.S)
+        result = json.loads(match.group(0) if match else raw)
+        doc_id = result.get('document_id')
+        doc = next((d for d in docs if d.id == int(doc_id)), None) if doc_id is not None else None
+    except Exception:
+        logger.exception('AI contract identification failed for project %s', pid)
+        doc = None; result = {'reason':'AI could not safely identify one unique document.'}
+    return page(request, 'ai_contract_review.html', user=u, project=p, document=doc,
+                reason=result.get('reason','Please verify the selected document.'), instruction=instruction)
+
+
+@app.post('/projects/{pid}/contracts/{document_id}/delete-confirmed')
+def delete_contract_confirmed(pid: int, document_id: int, request: Request,
+                              confirm_filename: str = Form(...), s: Session = Depends(db)):
+    u = require_user(request, s)
+    if u.role not in ['owner_admin', 'operations_manager', 'project_manager']:
+        raise HTTPException(403, 'Not permitted')
+    project_for(s, u, pid)
+    doc = s.scalar(select(ProjectDocument).where(ProjectDocument.id == document_id,
+        cast(ProjectDocument.company_id, String) == str(u.company_id), ProjectDocument.project_id == pid,
+        ProjectDocument.document_type.in_(['customer_contract','subcontractor_agreement'])))
+    if not doc: raise HTTPException(404, 'Contract document not found')
+    if confirm_filename.strip() != doc.filename:
+        raise HTTPException(400, 'Confirmation filename does not match. Nothing was deleted.')
+    stored_path = UPLOAD_DIR / str(u.company_id) / str(pid) / doc.stored_name
+    s.delete(doc); s.commit()
+    try:
+        if stored_path.is_file(): stored_path.unlink()
+    except OSError:
+        logger.exception('Could not remove contract file %s', stored_path.name)
+    request.session['notice'] = 'Selected contract document deleted after explicit confirmation.'
+    return RedirectResponse(f'/projects/{pid}#documents', 303)
 
 
 @app.post('/projects/{pid}/tasks')
