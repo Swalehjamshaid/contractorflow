@@ -777,7 +777,14 @@ def _groq_chat_completion(messages, *, max_tokens=1400, temperature=0.2):
     req = urllib.request.Request(
         'https://api.groq.com/openai/v1/chat/completions',
         data=payload,
-        headers={'Authorization': f'Bearer {api_key}', 'Content-Type': 'application/json'},
+        headers={
+            'Authorization': f'Bearer {api_key}',
+            'Content-Type': 'application/json',
+            'Accept': 'application/json',
+            # Do not send urllib's default Python-urllib/<version> signature.
+            # Groq's Cloudflare edge can reject that client signature with HTTP 403 / 1010.
+            'User-Agent': 'ContractorFlow/1.0 (Groq API client)',
+        },
         method='POST',
     )
     try:
