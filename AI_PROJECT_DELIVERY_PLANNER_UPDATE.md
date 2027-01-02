@@ -38,3 +38,12 @@
 - Groq produces an evidence-led report covering project health, scope/contract alignment, schedule and dependencies, cost exposure, BOQ/change orders, procurement/vendor gaps, workforce/equipment, field progress, quality/inspection evidence, permits/safety/compliance questions, cash flow, risks and a next-seven-day action plan.
 - Each generated review is saved in the additive `ai_project_reviews` table and the latest report appears in the project workspace. The report is a snapshot; refresh after records change.
 - The review is advisory only. It cannot approve records, make payments, appoint vendors, certify compliance, or replace a licensed professional. The AI only sees the bounded, company/project-scoped snapshot prepared by the backend.
+
+
+## Simple AI stage workflow and Project Line linking (2027-01-02)
+- Simplified the planner wording so the user describes the full project once, answers Groq's focused questions, then reviews the generated stages. Questions explicitly cover real vendor company names, contact person, phone/email, agreed/quoted value where supplied, and stage start/finish dates. Groq is instructed never to invent a vendor or quote.
+- Each AI stage now stores its real vendor name/contact (only if supplied), proposed stage date window and vendor contract value. Stage dates are derived from its dated subtasks.
+- Approving a stage creates its linked Tasks records and automatically creates a matching WorkPackage in the existing Project Line. The AI stage stores the WorkPackage ID, so repeated approval cannot create duplicate line items. Previously approved stages without a Project Line link can be linked using the same button.
+- Project Line displays the vendor, start/finish dates, stage status and progress, and marks the next uncompleted stage as **Next stage**. Updating a linked line item to In Progress or Complete synchronises its AI stage status and linked task statuses.
+- The migration is additive: three nullable/defaulted columns are added to `project_ai_plan_items`; existing tables and records are not dropped or reset. Brevo and Groq integrations remain in place.
+- AI planning is still a draft until a manager approves each stage. Vendor selection and contract values are not treated as verified unless supplied and reviewed by the user.

@@ -6,7 +6,7 @@ from sqlalchemy import inspect
 def test_ai_plan_table_is_created_additively():
     assert 'project_ai_plan_items' in inspect(app.engine).get_table_names()
     columns = {c['name'] for c in inspect(app.engine).get_columns('project_ai_plan_items')}
-    assert {'company_id', 'project_id', 'parent_id', 'title', 'estimated_cost', 'subcontractor', 'linked_task_id', 'suggested_trade', 'dependency', 'duration_days', 'start_date', 'end_date'} <= columns
+    assert {'company_id', 'project_id', 'parent_id', 'title', 'estimated_cost', 'subcontractor', 'linked_task_id', 'linked_work_package_id', 'vendor_contact', 'vendor_contract_value', 'suggested_trade', 'dependency', 'duration_days', 'start_date', 'end_date'} <= columns
 
 
 def test_groq_planner_routes_exist():
@@ -20,8 +20,9 @@ def test_groq_planner_routes_exist():
 
 def test_project_template_contains_ai_task_planner_and_contract_review():
     html = Path('templates/project_detail.html').read_text()
-    assert 'Ask Groq to divide this task into stages and subtasks' in html
-    assert 'Assign subcontractor / vendor' in html
+    assert 'One simple AI setup — Groq plans every stage' in html
+    assert 'Save stage + show in Project Line' in html
+    assert 'Linked to Project Line' in html
     assert 'Timeline:' in html
     assert 'AI draft allowance total' in html
     assert 'Ask Groq to find a contract you want to remove' in html
@@ -49,3 +50,14 @@ def test_ai_project_360_review_route_and_persistence_model():
     html = Path('templates/project_detail.html').read_text()
     assert 'AI Project 360' in html
     assert 'Generate / refresh AI 360 project review' in html
+
+
+def test_ai_stage_approval_links_tasks_vendor_and_timeline_to_project_line():
+    source = Path('app.py').read_text()
+    assert 'stage.linked_work_package_id = wp.id' in source
+    assert 'subcontractor_contact=(stage.vendor_contact or' in source
+    assert 'start_date=stage.start_date or' in source
+    assert 'linked_stage.status = 'completed'' in source
+    html = Path('templates/project_detail.html').read_text()
+    assert 'Next stage' in html
+    assert 'Vendor:' in html

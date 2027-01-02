@@ -170,6 +170,9 @@ class ProjectAIPlanItem(Base):
     unit_cost: Mapped[float] = mapped_column(Float, default=0)
     estimated_cost: Mapped[float] = mapped_column(Float, default=0)
     subcontractor: Mapped[str] = mapped_column(String(180), default='')
+    vendor_contact: Mapped[str] = mapped_column(String(255), default='')
+    vendor_contract_value: Mapped[float] = mapped_column(Float, default=0)
+    linked_work_package_id: Mapped[Optional[int]] = mapped_column(ForeignKey('work_packages.id'), nullable=True, index=True)
     suggested_trade: Mapped[str] = mapped_column(String(120), default='')
     dependency: Mapped[str] = mapped_column(Text, default='')
     duration_days: Mapped[int] = mapped_column(Integer, default=0)
@@ -1658,7 +1661,7 @@ WORK DESCRIPTION: {task_name}
 OTHER NOTES: {project_scope[:5000]}
 Ask 5 to 10 high-value questions tailored to this exact scope. Do not ask questions whose answers are already present.
 For a basement, consider dimensions, excavation depth, soil/geotechnical report, groundwater, shoring, access, structural drawings, waterproofing/drainage, intended use, utilities, finishes, permits/inspections, schedule and procurement responsibility.
-For all work, cover only relevant questions across: project dimensions/scope, drawings and existing conditions, local permits and inspections, quality/acceptance criteria, start/deadline and working calendar, sequencing/dependencies, materials/specifications, labor/trades, equipment, vendor/subcontractor responsibilities, procurement lead times, budget/cost allowances, contingency, payment milestones, site logistics, safety planning and closeout/warranty. Ask one question per form field and make questions answerable in plain language. Include a short hint explaining why each answer matters. Do not assume US jurisdiction; ask for state/city and applicable code authority if missing.
+For all work, cover only relevant questions across: project dimensions/scope, drawings and existing conditions, local permits and inspections, quality/acceptance criteria, start/deadline and working calendar, sequencing/dependencies, materials/specifications, labor/trades, equipment, vendor/subcontractor responsibilities, procurement lead times, budget/cost allowances, contingency, payment milestones, site logistics, safety planning and closeout/warranty. IMPORTANT: include a clear question asking the owner to list each construction stage with its actual vendor/subcontractor company name, contact person, phone/email, agreed/quoted amount (if any), and planned start and finish dates. Ask for all known stage/vendor details in one simple list so the full project can be linked to the Project Line. If a vendor is not selected yet, record 'Not selected' rather than inventing a company. Ask one question per form field and make questions answerable in plain language. Include a short hint explaining why each answer matters. Do not assume US jurisdiction; ask for state/city and applicable code authority if missing.
 Return ONLY JSON: {{"questions":[{{"question":"...","hint":"..."}}]}}."""
     try:
         raw, model = _groq_chat_completion([
@@ -1704,8 +1707,8 @@ MAIN SCOPE: {interview['task_name']}
 PROJECT NOTES: {interview.get('project_scope','')}
 OWNER ANSWERS: {json.dumps(answers, ensure_ascii=False)}
 Return ONLY JSON:
-{{"stages":[{{"title":"...","description":"...","subtasks":[{{"title":"...","description":"...","cost_category":"materials|labor|equipment|subcontractor|permits|other","quantity":0,"unit":"LS","unit_cost":0,"estimated_cost":0,"suggested_subcontractor_trade":"...","suggested_vendor_scope":"...","dependency":"...","duration_days":0,"start_day":1,"end_day":3,"milestone":"...","inspection_or_permit":"...","procurement_lead_days":0}}]}}],"assumptions":[],"missing_information":[]}}
-Create 4–15 ordered stages and 2–10 actionable subtasks per stage. Include site setup, enabling works, construction, MEP/services, inspections/testing and closeout where relevant. Include task descriptions, acceptance checkpoints, dependencies, duration_days, start_day/end_day offsets from project start, milestones, permits/inspections and procurement lead times. Provide a realistic cost breakdown by materials, labor, equipment, subcontractor, permits and other; show quantities, units, unit costs and extended costs only when supported by the answers. Suggest vendor trade/scope, NEVER invent actual vendor names. Schedule tasks sequentially unless a real dependency permits overlap; flag critical path assumptions. Treat estimates as planning allowances, not quotes. Use zero for cost/quantity if data is insufficient; do not fabricate supplier quotes, engineering design, soil conditions, actual subcontractor names or verified rates. Put uncertainty and required licensed-professional verification in missing_information/assumptions. Draft only, not an approved budget."""
+{{"stages":[{{"title":"...","description":"...","vendor_name":"actual user-provided vendor name or empty","vendor_contact":"actual contact person, phone and email or empty","vendor_contract_value":0,"subtasks":[{{"title":"...","description":"...","cost_category":"materials|labor|equipment|subcontractor|permits|other","quantity":0,"unit":"LS","unit_cost":0,"estimated_cost":0,"suggested_subcontractor_trade":"...","suggested_vendor_scope":"...","dependency":"...","duration_days":0,"start_day":1,"end_day":3,"milestone":"...","inspection_or_permit":"...","procurement_lead_days":0}}]}}],"assumptions":[],"missing_information":[]}}
+Create 4–15 ordered stages and 2–10 actionable subtasks per stage. Include site setup, enabling works, construction, MEP/services, inspections/testing and closeout where relevant. Include task descriptions, acceptance checkpoints, dependencies, duration_days, start_day/end_day offsets from project start, milestones, permits/inspections and procurement lead times. Provide a realistic cost breakdown by materials, labor, equipment, subcontractor, permits and other; show quantities, units, unit costs and extended costs only when supported by the answers. Suggest vendor trade/scope. Use actual vendor names and contact details only when explicitly supplied in owner answers; otherwise leave vendor_name/vendor_contact empty. Never invent vendor names, contact details, or contract values. Schedule tasks sequentially unless a real dependency permits overlap; flag critical path assumptions. Treat estimates as planning allowances, not quotes. Use zero for cost/quantity if data is insufficient; do not fabricate supplier quotes, engineering design, soil conditions, actual subcontractor names or verified rates. Put uncertainty and required licensed-professional verification in missing_information/assumptions. Draft only, not an approved budget."""
     try:
         raw, model = _groq_chat_completion([
             {'role':'system','content':'Return valid JSON only. No markdown. You are a careful construction planner; never invent safety-critical facts.'},
@@ -1719,9 +1722,18 @@ Create 4–15 ordered stages and 2–10 actionable subtasks per stage. Include s
         for stage in stages:
             if not isinstance(stage, dict) or not str(stage.get('title','')).strip():
                 continue
+            vendor_name = str(stage.get('vendor_name') or '').strip()
+            if vendor_name.lower() in {'not selected', 'not provided', 'unknown', 'tbd', 'to be determined'}:
+                vendor_name = ''
+            vendor_contact = str(stage.get('vendor_contact') or '').strip()[:255]
+            try:
+                vendor_contract_value = max(float(stage.get('vendor_contract_value') or 0), 0)
+            except (TypeError, ValueError):
+                vendor_contract_value = 0
             parent = ProjectAIPlanItem(company_id=u.company_id, project_id=pid, created_by=u.id,
                 item_type='stage', title=str(stage['title']).strip()[:220],
-                description=str(stage.get('description',''))[:5000], status='draft')
+                description=str(stage.get('description',''))[:5000], subcontractor=vendor_name,
+                vendor_contact=vendor_contact, vendor_contract_value=vendor_contract_value, status='draft')
             s.add(parent); s.flush(); created.append(parent)
             for sub in (stage.get('subtasks') or [])[:15]:
                 if not isinstance(sub, dict) or not str(sub.get('title','')).strip():
@@ -1762,6 +1774,18 @@ Create 4–15 ordered stages and 2–10 actionable subtasks per stage. Include s
                     estimated_cost=cost, subcontractor='', suggested_trade=trade,
                     dependency=dependency, duration_days=duration, start_date=start_date, end_date=end_date,
                     status='draft'))
+        # Give each stage its own date window from its generated subtasks so it can
+        # appear as a connected work package in the Project Line after approval.
+        for stage_item in created:
+            children = list(s.scalars(select(ProjectAIPlanItem).where(
+                ProjectAIPlanItem.company_id == u.company_id,
+                ProjectAIPlanItem.project_id == pid,
+                ProjectAIPlanItem.parent_id == stage_item.id)))
+            dated_starts = [x.start_date for x in children if x.start_date]
+            dated_ends = [x.end_date for x in children if x.end_date]
+            stage_item.start_date = min(dated_starts) if dated_starts else ''
+            stage_item.end_date = max(dated_ends) if dated_ends else ''
+            stage_item.duration_days = sum(max(int(x.duration_days or 0), 0) for x in children)
         if not created:
             raise ValueError('Groq returned no usable construction stages.')
         s.commit()
@@ -1789,6 +1813,7 @@ def approve_project_ai_plan(pid: int, plan_id: int, request: Request, s: Session
     if not items or not any(x.id == plan_id and x.item_type == 'stage' for x in items):
         raise HTTPException(404, 'AI plan stage not found')
     stage = next(x for x in items if x.id == plan_id)
+    children = [x for x in items if x.item_type == 'subtask']
     for item in items:
         item.status = 'approved'
         if item.item_type == 'subtask' and not item.linked_task_id:
@@ -1796,9 +1821,23 @@ def approve_project_ai_plan(pid: int, plan_id: int, request: Request, s: Session
                 title=item.title[:200], description=(item.description or '')[:5000],
                 budget_cost=max(float(item.estimated_cost or 0), 0), status='open')
             s.add(linked); s.flush(); item.linked_task_id = linked.id
+    # The approved AI stage is also inserted into Project Line. The link id
+    # prevents duplicate work packages if the user clicks approve more than once.
+    if not stage.linked_work_package_id:
+        count = s.scalar(select(func.count(WorkPackage.id)).where(
+            WorkPackage.company_id == u.company_id, WorkPackage.project_id == pid)) or 0
+        stage_budget = sum(max(float(x.estimated_cost or 0), 0) for x in children)
+        wp = WorkPackage(company_id=u.company_id, project_id=pid, sequence=count + 1,
+            title=stage.title[:200], subcontractor=(stage.subcontractor or '')[:180],
+            subcontractor_contact=(stage.vendor_contact or '')[:255],
+            contract_value=max(float(stage.vendor_contract_value or 0), 0),
+            budget_cost=stage_budget, actual_cost=0, progress=0, status='not_started',
+            start_date=stage.start_date or '', end_date=stage.end_date or '',
+            notes=(stage.description or '')[:5000])
+        s.add(wp); s.flush(); stage.linked_work_package_id = wp.id
     s.commit()
-    request.session['notice'] = 'AI-generated stage and subtasks approved and added to the project task register.'
-    return RedirectResponse(f'/projects/{pid}#ai-task-planner', 303)
+    request.session['notice'] = 'Stage saved, its AI tasks were linked to the Tasks register, and the stage/vendor/timeline were added to Project Line.'
+    return RedirectResponse(f'/projects/{pid}#project-line', 303)
 
 
 @app.post('/projects/{pid}/ai-plan-items/{item_id}/assign')
@@ -1940,6 +1979,24 @@ def update_work_package(
     if not w: raise HTTPException(404, 'Work package not found')
     if not 0 <= progress <= 100 or actual_cost < 0: raise HTTPException(400, 'Invalid progress or cost')
     w.progress, w.actual_cost, w.status = progress, actual_cost, status
+    linked_stage = s.scalar(select(ProjectAIPlanItem).where(
+        ProjectAIPlanItem.company_id == u.company_id,
+        ProjectAIPlanItem.project_id == pid,
+        ProjectAIPlanItem.linked_work_package_id == w.id,
+        ProjectAIPlanItem.item_type == 'stage'))
+    if linked_stage:
+        linked_stage.status = 'completed' if status == 'done' or progress >= 100 else ('in_progress' if progress > 0 or status == 'in_progress' else 'approved')
+        linked_task_ids = [x for x in s.scalars(select(ProjectAIPlanItem.linked_task_id).where(
+            ProjectAIPlanItem.company_id == u.company_id,
+            ProjectAIPlanItem.project_id == pid,
+            ProjectAIPlanItem.parent_id == linked_stage.id,
+            ProjectAIPlanItem.linked_task_id.is_not(None))) if x]
+        linked_tasks = list(s.scalars(select(Task).where(
+            Task.company_id == u.company_id, Task.project_id == pid, Task.id.in_(linked_task_ids)))) if linked_task_ids else []
+        if status == 'done' or progress >= 100:
+            for task in linked_tasks: task.status = 'done'
+        elif progress > 0 or status == 'in_progress':
+            for task in linked_tasks: task.status = 'in_progress'
     s.commit()
     return RedirectResponse(f'/projects/{pid}#project-line', 303)
 
