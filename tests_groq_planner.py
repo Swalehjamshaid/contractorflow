@@ -13,6 +13,7 @@ def test_groq_planner_routes_exist():
     paths = {r.path for r in app.app.routes}
     assert '/projects/{pid}/ai-plan/generate' in paths
     assert '/projects/{pid}/ai-plan/answer' in paths
+    assert 'adaptive' in Path('app.py').read_text().lower()
     assert '/projects/{pid}/ai-plan/approve-all' in paths
     assert '/projects/{pid}/tasks/{tid}/status' in paths
     assert '/projects/{pid}/currency' in paths
@@ -24,7 +25,9 @@ def test_groq_planner_routes_exist():
 
 def test_project_template_contains_ai_task_planner_and_contract_review():
     html = Path('templates/project_detail.html').read_text()
-    assert 'One simple AI setup — Groq plans every stage' in html
+    assert 'Groq interviews you and plans every task' in html
+    assert 'Groq chooses every next question from your previous answers' in html
+    assert 'ai_notice' in html
     assert 'Friendly AI project interview' in html
     assert 'Approve all stages & create tasks' in html
     assert 'Save answer & next question' in html

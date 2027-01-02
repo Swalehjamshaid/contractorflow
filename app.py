@@ -127,10 +127,18 @@ class Task(Base):
     title: Mapped[str] = mapped_column(String(200))
     description: Mapped[str] = mapped_column(Text, default='')
     status: Mapped[str] = mapped_column(String(30), default='open')
+    progress_percent: Mapped[int] = mapped_column(Integer, default=0)
     revenue: Mapped[float] = mapped_column(Float, default=0)
     budget_cost: Mapped[float] = mapped_column(Float, default=0)
     actual_cost: Mapped[float] = mapped_column(Float, default=0)
     committed_cost: Mapped[float] = mapped_column(Float, default=0)
+    vendor_name: Mapped[str] = mapped_column(String(180), default='')
+    vendor_contact: Mapped[str] = mapped_column(String(255), default='')
+    vendor_contract_value: Mapped[float] = mapped_column(Float, default=0)
+    planned_start_date: Mapped[str] = mapped_column(String(30), default='')
+    planned_end_date: Mapped[str] = mapped_column(String(30), default='')
+    duration_days: Mapped[int] = mapped_column(Integer, default=0)
+    dependency: Mapped[str] = mapped_column(Text, default='')
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
@@ -1377,8 +1385,9 @@ def dashboard(request: Request, s: Session = Depends(db)):
         for project in projects:
             project_tasks = list(s.scalars(select(Task).where(Task.company_id == u.company_id, Task.project_id == project.id)))
             done_count = sum(1 for task in project_tasks if task.status == 'done')
+            progress_values = [100 if task.status == 'done' else ((int(task.progress_percent or 50)) if task.status == 'in_progress' else int(task.progress_percent or 0)) for task in project_tasks]
             project_progress[project.id] = {'done': done_count, 'total': len(project_tasks),
-                'percent': round(done_count / len(project_tasks) * 100) if project_tasks else 0}
+                'percent': round(sum(progress_values) / len(progress_values)) if progress_values else 0}
     except Exception:
         # Keep the user signed in and expose a useful server-side traceback.
         # Roll back the failed transaction before returning a safe dashboard state.
@@ -1415,7 +1424,8 @@ def project_detail(pid: int, request: Request, s: Session = Depends(db)):
     procurement_entries = [x for x in project_entries if x.entry_type == 'procurement']
     workforce_entries = [x for x in project_entries if x.entry_type == 'workforce']
     completed = sum(1 for t in tasks if t.status == 'done')
-    progress = round((completed / len(tasks)) * 100) if tasks else 0
+    progress_values = [100 if t.status == 'done' else ((int(t.progress_percent or 50)) if t.status == 'in_progress' else int(t.progress_percent or 0)) for t in tasks]
+    progress = round(sum(progress_values) / len(progress_values)) if progress_values else 0
     spent = sum(float(x.amount or 0) for x in expenses)
     invoiced = sum(float(x.amount or 0) for x in invoices)
     documents = list(s.scalars(select(ProjectDocument).where(cast(ProjectDocument.company_id, String) == str(u.company_id), cast(ProjectDocument.project_id, String) == str(pid)).order_by(ProjectDocument.id.desc())))
@@ -1442,7 +1452,8 @@ def project_detail(pid: int, request: Request, s: Session = Depends(db)):
         AIProjectReview.company_id == u.company_id, AIProjectReview.project_id == pid
     ).order_by(AIProjectReview.created_at.desc()).limit(1))
     # Render the project workspace with only records belonging to this project.
-    return page(request, 'project_detail.html', user=u, project=p, tasks=tasks, work_packages=work_packages, line_revenue=line_revenue, line_cost=line_cost, total_profit_loss=total_profit_loss, line_margin=line_margin, reports=reports, changes=changes, expenses=expenses, invoices=invoices, invoice_balances=invoice_balances, documents=documents, progress=progress, completed=completed, task_count=len(tasks), spent=spent, invoiced=invoiced, paid=paid, outstanding=max(invoiced-paid, 0), task_revenue=task_revenue, task_budget_cost=task_budget_cost, task_actual_cost=task_actual_cost, task_committed_cost=task_committed_cost, task_profit=task_profit, project_entries=project_entries, estimate_entries=estimate_entries, project_estimates=project_estimates, estimate_totals=estimate_totals, procurement_entries=procurement_entries, workforce_entries=workforce_entries, ai_plan_stages=ai_plan_stages, ai_plan_map=ai_plan_map, pending_ai_interview=request.session.get(f'ai_interview_{pid}'), ai_project_alerts=ai_project_alerts, ai_360_review=ai_360_review, title='Project details', can_manage=u.role in ['owner_admin','operations_manager','project_manager'])
+    ai_notice = request.session.pop('notice', None)
+    return page(request, 'project_detail.html', user=u, project=p, ai_notice=ai_notice, tasks=tasks, work_packages=work_packages, line_revenue=line_revenue, line_cost=line_cost, total_profit_loss=total_profit_loss, line_margin=line_margin, reports=reports, changes=changes, expenses=expenses, invoices=invoices, invoice_balances=invoice_balances, documents=documents, progress=progress, completed=completed, task_count=len(tasks), spent=spent, invoiced=invoiced, paid=paid, outstanding=max(invoiced-paid, 0), task_revenue=task_revenue, task_budget_cost=task_budget_cost, task_actual_cost=task_actual_cost, task_committed_cost=task_committed_cost, task_profit=task_profit, project_entries=project_entries, estimate_entries=estimate_entries, project_estimates=project_estimates, estimate_totals=estimate_totals, procurement_entries=procurement_entries, workforce_entries=workforce_entries, ai_plan_stages=ai_plan_stages, ai_plan_map=ai_plan_map, pending_ai_interview=request.session.get(f'ai_interview_{pid}'), ai_project_alerts=ai_project_alerts, ai_360_review=ai_360_review, title='Project details', can_manage=u.role in ['owner_admin','operations_manager','project_manager'])
 
 
 
@@ -1651,73 +1662,107 @@ def print_project_estimate(pid: int, estimate_id: int, request: Request, s: Sess
 @app.post('/projects/{pid}/ai-plan/questions')
 def start_project_ai_interview(pid: int, request: Request, task_name: str = Form(...),
                                project_scope: str = Form(''), s: Session = Depends(db)):
-    """Ask Groq for project-specific clarification questions before drafting work packages."""
+    """Start a truly conversational, one-question-at-a-time Groq project interview."""
     u = require_user(request, s)
     if u.role not in ['owner_admin', 'operations_manager', 'project_manager']:
         raise HTTPException(403, 'Not permitted')
     p = project_for(s, u, pid)
     task_name = task_name.strip()[:200]
     if not task_name:
-        raise HTTPException(400, 'Describe the project or construction work first.')
-    prompt = f"""Interview the project owner before creating a construction work breakdown.
-PROJECT: {p.name}
-CLIENT: {p.client or 'Not provided'}
-LOCATION: {p.address or 'Not provided'}
-CONTRACT/BUDGET: {p.budget or 'Not provided'} {p.currency_code or 'USD'}
-WORK DESCRIPTION: {task_name}
-OTHER NOTES: {project_scope[:5000]}
-Ask 5 to 10 high-value questions tailored to this exact scope. Do not ask questions whose answers are already present.
-For a basement, consider dimensions, excavation depth, soil/geotechnical report, groundwater, shoring, access, structural drawings, waterproofing/drainage, intended use, utilities, finishes, permits/inspections, schedule and procurement responsibility.
-For all work, cover only relevant questions across: project dimensions/scope, drawings and existing conditions, local permits and inspections, quality/acceptance criteria, start/deadline and working calendar, sequencing/dependencies, materials/specifications, labor/trades, equipment, vendor/subcontractor responsibilities, procurement lead times, budget/cost allowances, contingency, payment milestones, site logistics, safety planning and closeout/warranty. IMPORTANT: include a clear question asking the owner to list each construction stage with its actual vendor/subcontractor company name, contact person, phone/email, agreed/quoted amount (if any), and planned start and finish dates. Ask for all known stage/vendor details in one simple list so the full project can be linked to the Project Line. If a vendor is not selected yet, record 'Not selected' rather than inventing a company. Ask one question per form field and make questions answerable in plain language. Include a short hint explaining why each answer matters. Do not assume US jurisdiction; ask for state/city and applicable code authority if missing.
-Return ONLY JSON: {{"questions":[{{"question":"...","hint":"..."}}]}}."""
+        request.session['notice'] = 'Please describe the main project task first.'
+        return RedirectResponse(f'/projects/{pid}#ai-task-planner', 303)
+    prompt = f"""You are ContractorFlow's friendly construction project interviewer.
+Project: {p.name}. Client: {p.client or 'Not provided'}. Location: {p.address or 'Not provided'}.
+Main task/scope: {task_name}. Details already supplied: {project_scope[:5000]}.
+Ask exactly ONE concise, useful first question. Start by understanding the scope and dimensions. Do not ask for information already supplied. Use plain language and one question only. Later you will interview the owner about EVERY main task and subtask, vendor assignment, actual vendor company/contact, quote or contract amount, materials/labour responsibility, planned start, duration and deadline, dependencies, inspections and acceptance criteria. Never invent vendor details, prices or dates. If vendor not chosen, record that as not selected. Consider relevant local permits and safety, but ask jurisdiction where needed. Return ONLY JSON: {{"question":"...","hint":"why this matters, in one short sentence"}}"""
     try:
         raw, model = _groq_chat_completion([
-            {'role':'system','content':'You are ContractorFlow construction project interviewer. Return valid JSON only.'},
-            {'role':'user','content':prompt}], max_tokens=2400, temperature=0.15)
+            {'role':'system','content':'Return valid JSON only. Ask exactly one friendly question.'},
+            {'role':'user','content':prompt}], max_tokens=700, temperature=0.2)
         data = json.loads(re.sub(r'^```(?:json)?\s*|\s*```$', '', raw.strip(), flags=re.I))
-        questions = data.get('questions') or []
-        questions = [{'question': str(x.get('question','')).strip()[:500],
-                      'hint': str(x.get('hint','')).strip()[:250]}
-                     for x in questions if isinstance(x, dict) and str(x.get('question','')).strip()]
-        if not 3 <= len(questions) <= 12:
-            raise ValueError('Groq returned an invalid question set. Please try again.')
+        question = str(data.get('question', '')).strip()[:500]
+        if not question:
+            raise ValueError('Groq did not return a question. Please try again.')
         request.session[f'ai_interview_{pid}'] = {
             'task_name': task_name, 'project_scope': project_scope[:5000],
-            'questions': questions, 'answers': [], 'current_index': 0, 'model': model
+            'questions': [{'question': question, 'hint': str(data.get('hint','')).strip()[:250]}],
+            'answers': [], 'current_index': 0, 'model': model
         }
-        request.session['notice'] = f'Groq prepared {len(questions)} project-specific questions. Answer them to build the plan.'
+        request.session['notice'] = 'Groq is ready. Answer each question and it will choose the next one based on your response.'
     except Exception as exc:
         logger.exception('Groq project interview failed for project %s', pid)
-        request.session['notice'] = f'AI interview failed: {str(exc)[:220]}'
+        request.session.pop(f'ai_interview_{pid}', None)
+        request.session['notice'] = f'Groq could not start the interview: {str(exc)[:260]}. Check GROQ_API_KEY and GROQ_MODEL in Railway Variables, then try again.'
     return RedirectResponse(f'/projects/{pid}#ai-task-planner', 303)
 
 
 @app.post('/projects/{pid}/ai-plan/answer')
 def answer_project_ai_interview(pid: int, request: Request, answer: str = Form(''), s: Session = Depends(db)):
-    """Save one friendly interview answer and reveal only the next Groq question."""
+    """Save one answer, then ask Groq to choose the next relevant question dynamically."""
     u = require_user(request, s)
     if u.role not in ['owner_admin', 'operations_manager', 'project_manager']:
         raise HTTPException(403, 'Not permitted')
-    project_for(s, u, pid)
+    p = project_for(s, u, pid)
     key = f'ai_interview_{pid}'
     interview = request.session.get(key)
     if not interview:
-        request.session['notice'] = 'Please start the AI project setup again.'
+        request.session['notice'] = 'The AI interview has not started. Enter the main task and start Groq setup.'
         return RedirectResponse(f'/projects/{pid}#ai-task-planner', 303)
-    questions = interview.get('questions') or []
+    questions = list(interview.get('questions') or [])
     index = int(interview.get('current_index', 0))
     answers = list(interview.get('answers') or [])
     if index >= len(questions):
         return RedirectResponse(f'/projects/{pid}#ai-task-planner', 303)
     value = answer.strip()[:5000]
     if not value:
-        request.session['notice'] = 'Please answer this question, or enter “Not sure yet”.'
+        request.session['notice'] = 'Please answer the question, or type “Not sure yet”.'
         return RedirectResponse(f'/projects/{pid}#ai-task-planner', 303)
     answers.append({'question': questions[index]['question'], 'answer': value})
     interview['answers'] = answers
-    interview['current_index'] = index + 1
-    request.session[key] = interview
-    request.session['notice'] = 'Answer saved. Here is the next question.' if index + 1 < len(questions) else 'Great — you answered all questions. Generate your project tasks when ready.'
+    # Ask Groq to decide what is still missing. This makes the interview adaptive,
+    # instead of presenting a fixed questionnaire that ignores previous answers.
+    followup_prompt = f"""You are interviewing a project owner for ContractorFlow.
+Project: {p.name}. Main scope: {interview.get('task_name','')}. Initial details: {interview.get('project_scope','')}.
+Conversation so far (question and owner answer): {json.dumps(answers, ensure_ascii=False)}.
+Decide whether you have enough information to create a complete, practical work breakdown for this scope.
+Before declaring done, make sure the plan can define all relevant stages and EACH actionable task/subtask, task sequence/dependencies, estimated duration and dates or clearly marked dates-to-confirm, labour/material/equipment needs, and vendor allocation per task. Ask for actual vendor/company name, contact person and phone/email, agreed amount, start date, completion date and working days where available. Never invent missing names, contact details, costs or dates; ask one question at a time. If vendor not selected, allow owner to say not selected. Ask follow-up questions about each important task when details are missing. Avoid repeating questions already answered. Keep questions relevant to this exact project and do not ask irrelevant construction questions.
+If important details remain, return {{"done":false,"question":"one next question only","hint":"short reason"}}.
+If enough details are collected to draft the full task plan, return {{"done":true,"question":"","hint":""}}.
+Return ONLY valid JSON."""
+    try:
+        raw, model = _groq_chat_completion([
+            {'role':'system','content':'You are an adaptive project interviewer. Return valid JSON only and ask at most one question.'},
+            {'role':'user','content':followup_prompt}], max_tokens=900, temperature=0.15)
+        data = json.loads(re.sub(r'^```(?:json)?\s*|\s*```$', '', raw.strip(), flags=re.I))
+        if bool(data.get('done')):
+            interview['current_index'] = len(questions)
+            interview['ready_for_plan'] = True
+            request.session[key] = interview
+            request.session['notice'] = 'Groq has enough information to prepare the full task-by-task plan. Review and generate the draft.'
+        else:
+            next_question = str(data.get('question', '')).strip()[:500]
+            if not next_question:
+                raise ValueError('Groq did not return the next question. Please submit your answer again.')
+            if len(questions) >= 30:
+                interview['current_index'] = len(questions)
+                interview['ready_for_plan'] = True
+                request.session[key] = interview
+                request.session['notice'] = 'The interview reached its question limit. Groq can now prepare a draft and list remaining unknowns for your review.'
+            else:
+                questions.append({'question': next_question, 'hint': str(data.get('hint','')).strip()[:250]})
+                interview['questions'] = questions
+                interview['current_index'] = len(answers)
+                interview['ready_for_plan'] = False
+                request.session[key] = interview
+                request.session['notice'] = 'Answer saved. Groq selected the next question based on your answer.'
+    except Exception as exc:
+        # Keep the answer and current question in session so a transient API error
+        # does not lose the owner's work. Retry by submitting the same answer.
+        interview['answers'] = answers[:-1]
+        interview['current_index'] = index
+        request.session[key] = interview
+        request.session['notice'] = f'Groq could not prepare the next question: {str(exc)[:240]}. Your previous answers are preserved; please try again.'
+        logger.exception('Groq follow-up question failed for project %s', pid)
     return RedirectResponse(f'/projects/{pid}#ai-task-planner', 303)
 
 
@@ -1749,8 +1794,8 @@ MAIN SCOPE: {interview['task_name']}
 PROJECT NOTES: {interview.get('project_scope','')}
 OWNER ANSWERS: {json.dumps(answers, ensure_ascii=False)}
 Return ONLY JSON:
-{{"stages":[{{"title":"...","description":"...","vendor_name":"actual user-provided vendor name or empty","vendor_contact":"actual contact person, phone and email or empty","vendor_contract_value":0,"subtasks":[{{"title":"...","description":"...","cost_category":"materials|labor|equipment|subcontractor|permits|other","quantity":0,"unit":"LS","unit_cost":0,"estimated_cost":0,"suggested_subcontractor_trade":"...","suggested_vendor_scope":"...","dependency":"...","duration_days":0,"start_day":1,"end_day":3,"milestone":"...","inspection_or_permit":"...","procurement_lead_days":0}}]}}],"assumptions":[],"missing_information":[]}}
-Create 4–15 ordered stages and 2–10 actionable subtasks per stage. Include site setup, enabling works, construction, MEP/services, inspections/testing and closeout where relevant. Include task descriptions, acceptance checkpoints, dependencies, duration_days, start_day/end_day offsets from project start, milestones, permits/inspections and procurement lead times. Provide a realistic cost breakdown by materials, labor, equipment, subcontractor, permits and other; show quantities, units, unit costs and extended costs only when supported by the answers. Suggest vendor trade/scope. Use actual vendor names and contact details only when explicitly supplied in owner answers; otherwise leave vendor_name/vendor_contact empty. Never invent vendor names, contact details, or contract values. Schedule tasks sequentially unless a real dependency permits overlap; flag critical path assumptions. Treat estimates as planning allowances, not quotes. Use zero for cost/quantity if data is insufficient; do not fabricate supplier quotes, engineering design, soil conditions, actual subcontractor names or verified rates. Put uncertainty and required licensed-professional verification in missing_information/assumptions. Draft only, not an approved budget."""
+{{"stages":[{{"title":"...","description":"...","vendor_name":"actual user-provided stage vendor or empty","vendor_contact":"actual contact person, phone and email or empty","vendor_contract_value":0,"subtasks":[{{"title":"...","description":"...","cost_category":"materials|labor|equipment|subcontractor|permits|other","quantity":0,"unit":"LS","unit_cost":0,"estimated_cost":0,"vendor_name":"actual user-provided vendor responsible for this specific task, otherwise empty","vendor_contact":"actual contact details for this task vendor, otherwise empty","vendor_contract_value":0,"suggested_subcontractor_trade":"...","suggested_vendor_scope":"...","dependency":"...","duration_days":0,"start_day":1,"end_day":3,"milestone":"...","inspection_or_permit":"...","procurement_lead_days":0}}]}}],"assumptions":[],"missing_information":[]}}
+Create 4–15 ordered stages and 2–10 actionable subtasks per stage. Include site setup, enabling works, construction, MEP/services, inspections/testing and closeout where relevant. Include task descriptions, acceptance checkpoints, dependencies, duration_days, start_day/end_day offsets from project start, milestones, permits/inspections and procurement lead times. Provide a realistic cost breakdown by materials, labor, equipment, subcontractor, permits and other; show quantities, units, unit costs and extended costs only when supported by the answers. Suggest vendor trade/scope. Assign a vendor to each individual subtask where the owner supplied a real vendor. Use actual vendor names and contact details only when explicitly supplied in owner answers; otherwise leave vendor_name/vendor_contact empty and populate suggested_subcontractor_trade. Never invent vendor names, contact details, or contract values. Keep vendor_contract_value at zero unless an actual task-level amount was provided; do not copy a stage-wide amount to every subtask. Schedule tasks sequentially unless a real dependency permits overlap; flag critical path assumptions. Treat estimates as planning allowances, not quotes. Use zero for cost/quantity if data is insufficient; do not fabricate supplier quotes, engineering design, soil conditions, actual subcontractor names or verified rates. Put uncertainty and required licensed-professional verification in missing_information/assumptions. Draft only, not an approved budget."""
     try:
         raw, model = _groq_chat_completion([
             {'role':'system','content':'Return valid JSON only. No markdown. You are a careful construction planner; never invent safety-critical facts.'},
@@ -1809,11 +1854,20 @@ Create 4–15 ordered stages and 2–10 actionable subtasks per stage. Include s
                                      ('Procurement lead days', sub.get('procurement_lead_days',''))]:
                     if value not in (None, ''):
                         details += f" | {label}: {value}"
+                task_vendor = str(sub.get('vendor_name') or '').strip()[:180]
+                if task_vendor.lower() in {'not selected', 'not provided', 'unknown', 'tbd', 'to be determined'}:
+                    task_vendor = ''
+                task_vendor_contact = str(sub.get('vendor_contact') or '').strip()[:255]
+                try:
+                    task_vendor_value = max(float(sub.get('vendor_contract_value') or 0), 0)
+                except (TypeError, ValueError):
+                    task_vendor_value = 0
                 s.add(ProjectAIPlanItem(company_id=u.company_id, project_id=pid, parent_id=parent.id,
                     created_by=u.id, item_type='subtask', title=str(sub['title']).strip()[:220],
                     description=details[:5000], cost_category=str(sub.get('cost_category','other'))[:60],
                     quantity=qty, unit=str(sub.get('unit','LS'))[:30], unit_cost=unit_cost,
-                    estimated_cost=cost, subcontractor='', suggested_trade=trade,
+                    estimated_cost=cost, subcontractor=task_vendor, vendor_contact=task_vendor_contact,
+                    vendor_contract_value=task_vendor_value, suggested_trade=trade,
                     dependency=dependency, duration_days=duration, start_date=start_date, end_date=end_date,
                     status='draft'))
         # Give each stage its own date window from its generated subtasks so it can
@@ -1866,7 +1920,12 @@ def approve_all_project_ai_plan(pid: int, request: Request, s: Session = Depends
             if not item.linked_task_id:
                 linked = Task(company_id=u.company_id, project_id=pid, created_by=u.id,
                     title=item.title[:200], description=(item.description or '')[:5000],
-                    budget_cost=max(float(item.estimated_cost or 0), 0), status='open')
+                    budget_cost=max(float(item.estimated_cost or 0), 0), status='open',
+                    vendor_name=(item.subcontractor or stage.subcontractor or '')[:180],
+                    vendor_contact=(item.vendor_contact or stage.vendor_contact or '')[:255],
+                    vendor_contract_value=max(float(item.vendor_contract_value or 0), 0),
+                    planned_start_date=item.start_date or '', planned_end_date=item.end_date or '',
+                    duration_days=max(int(item.duration_days or 0), 0), dependency=item.dependency or '')
                 s.add(linked); s.flush(); item.linked_task_id = linked.id
             if item.status == 'draft': item.status = 'approved'
         if not stage.linked_work_package_id:
@@ -1904,7 +1963,12 @@ def approve_project_ai_plan(pid: int, plan_id: int, request: Request, s: Session
         if item.item_type == 'subtask' and not item.linked_task_id:
             linked = Task(company_id=u.company_id, project_id=pid, created_by=u.id,
                 title=item.title[:200], description=(item.description or '')[:5000],
-                budget_cost=max(float(item.estimated_cost or 0), 0), status='open')
+                budget_cost=max(float(item.estimated_cost or 0), 0), status='open',
+                vendor_name=(item.subcontractor or stage.subcontractor or '')[:180],
+                vendor_contact=(item.vendor_contact or stage.vendor_contact or '')[:255],
+                vendor_contract_value=max(float(item.vendor_contract_value or 0), 0),
+                planned_start_date=item.start_date or '', planned_end_date=item.end_date or '',
+                duration_days=max(int(item.duration_days or 0), 0), dependency=item.dependency or '')
             s.add(linked); s.flush(); item.linked_task_id = linked.id
     # The approved AI stage is also inserted into Project Line. The link id
     # prevents duplicate work packages if the user clicks approve more than once.
@@ -2021,7 +2085,7 @@ def update_project_currency(pid: int, request: Request, currency_code: str = For
 
 
 @app.post('/projects/{pid}/tasks/{tid}/status')
-def update_project_task_status(pid: int, tid: int, request: Request, status: str = Form(...), s: Session = Depends(db)):
+def update_project_task_status(pid: int, tid: int, request: Request, status: str = Form(...), progress_percent: Optional[int] = Form(None), s: Session = Depends(db)):
     """Update one task from its project dashboard with tenant/project isolation."""
     u = require_user(request, s)
     if u.role not in ['owner_admin', 'operations_manager', 'project_manager', 'site_supervisor']:
@@ -2032,6 +2096,16 @@ def update_project_task_status(pid: int, tid: int, request: Request, status: str
     task = s.scalar(select(Task).where(Task.id == tid, Task.company_id == u.company_id, Task.project_id == pid))
     if not task:
         raise HTTPException(404, 'Task not found')
+    if progress_percent is not None and not 0 <= progress_percent <= 100:
+        raise HTTPException(400, 'Task progress must be between 0 and 100.')
+    if status == 'done':
+        task.progress_percent = 100
+    elif status == 'open':
+        task.progress_percent = 0
+    elif progress_percent is not None:
+        task.progress_percent = progress_percent
+    elif status == 'in_progress' and (task.progress_percent or 0) == 0:
+        task.progress_percent = 50
     task.status = status
     # Keep the AI stage and Project Line progress synchronized with individual task updates.
     plan_item = s.scalar(select(ProjectAIPlanItem).where(
@@ -2048,8 +2122,8 @@ def update_project_task_status(pid: int, tid: int, request: Request, status: str
             linked_ids = [child.linked_task_id for child in children if child.linked_task_id]
             linked_tasks = list(s.scalars(select(Task).where(
                 Task.company_id == u.company_id, Task.project_id == pid, Task.id.in_(linked_ids)))) if linked_ids else []
-            done_count = sum(1 for linked in linked_tasks if linked.status == 'done')
-            stage_progress = round(done_count / len(children) * 100) if children else 0
+            progress_values = [100 if linked.status == 'done' else ((int(linked.progress_percent or 50)) if linked.status == 'in_progress' else int(linked.progress_percent or 0)) for linked in linked_tasks]
+            stage_progress = round(sum(progress_values) / len(progress_values)) if progress_values else 0
             stage.status = 'completed' if stage_progress == 100 else ('in_progress' if stage_progress else 'approved')
             if stage.linked_work_package_id:
                 package = s.scalar(select(WorkPackage).where(
