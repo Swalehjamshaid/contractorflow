@@ -1,42 +1,22 @@
-# Groq AI project task planner
+# ContractorFlow Groq AI Project Manager
 
-Inside a selected project, the manager enters the **main task / initial construction work**
-(for example, "Construct the basement"). The existing Groq model (`GROQ_MODEL`) proposes
-an ordered work breakdown: construction stages, actionable subtasks, descriptions, cost
-categories, quantities/units where supportable, estimated allowances and suggested
-subcontractor trades.
+## Project task planning
+1. An authorised project manager describes a project or work package.
+2. The backend sends the selected project details and scope to the configured Groq model.
+3. Groq returns tailored clarification questions. The user's answers are kept in the authenticated server session.
+4. Groq creates a structured draft work breakdown: stages, subtasks, descriptions, cost categories, quantities, unit costs, estimated costs, suggested subcontractor trades, dependencies, durations, assumptions and missing information.
+5. Draft stages and subtasks are stored in PostgreSQL in `project_ai_plan_items`, scoped to the current company and project.
+6. An authorised user reviews and approves a stage. Its subtasks are then linked into the existing `tasks` table. AI drafts do not silently become approved budgets or actual costs.
 
-The generated plan is saved as a draft. A project manager reviews the assumptions and
-costs, assigns actual subcontractors, edits/removes unsuitable items, and explicitly
-approves each stage. Approval creates project tasks for its subtasks. AI allowances are
-not vendor quotes or verified actual costs. Missing inputs must remain visible for human
-completion; do not treat invented rates as confirmed costs.
+## Project and company AI analysis
+The universal Groq assistant can receive a tenant-scoped project snapshot or, when no project is selected, a tenant-scoped company portfolio snapshot. Available context includes project records, tasks, work packages, AI work breakdown items, project register entries (including procurement/workforce entries), estimates, expenses, invoices, payments, change orders and recent daily reports. The model can answer questions and flag issues grounded in that snapshot.
 
-## Project workspace reliability
+## Important boundaries
+- Groq does not continuously monitor in the background. The assistant analyses the latest database snapshot when the user asks a question. True scheduled alerts require a separately deployed scheduler/worker and notification workflow.
+- AI estimates and suggestions are drafts, not supplier quotations, engineering designs or verified construction rates.
+- Database writes, approvals, payments, invoices and deletions remain controlled by authorised backend workflows.
+- Company/project scoping is enforced by backend queries; the model is not given credentials or unrestricted database access.
+- Live Groq API and Railway production behaviour must be verified after deployment with a rotated API key.
 
-The project document list and contract review/delete queries compare `company_id` and
-`project_id` as text values. This supports legacy databases where either ownership
-column was created as TEXT, as well as current integer columns, without altering data.
-
-When deleting a project, its AI plan rows are removed before linked tasks, and project
-document rows are removed using the same type-safe ownership filter. Project deletion
-remains a destructive, permission-restricted action and must require exact project-name
-confirmation in the existing UI.
-
-## Deployment
-
-Back up the Railway PostgreSQL database before deployment. Replace repository source
-files with this ZIP, retain existing Railway environment variables, and verify project
-workspace opening and AI generation in staging before production use.
-
-## Interactive scope interview (updated 2027-01-02)
-
-The planner now has a two-step workflow:
-
-1. Enter the main construction work and any known scope notes.
-2. Groq asks 2–8 relevant clarification questions based on the project and work description.
-3. The answers are submitted to Groq to create ordered stages and actionable subtasks, including descriptions, cost category, quantities/units when supportable, allowances, suggested trade, dependency and duration.
-4. The draft stages and subtasks are persisted in `project_ai_plan_items` with the selected company/project IDs.
-5. A permitted project manager reviews and approves each stage. Approval creates linked records in the existing `tasks` table. Draft generation alone does not post tasks to the execution task register.
-
-Unknown or safety-critical engineering inputs must be flagged rather than guessed. AI costs are planning allowances, not supplier quotations or actual costs. Existing database tables and records are preserved; the planner uses the existing additive AI plan table.
+## Scheduled monitoring and alerts
+A separate `monitor_worker.py` Railway service can poll active projects at a configurable interval, request evidence-based Groq risk findings, deduplicate and store alerts in `ai_project_alerts`, and email authorised company managers about newly created high/critical alerts. The web workspace displays open alerts and authorised managers can resolve them. Configure a single worker replica and follow `RAILWAY_AI_MONITOR_SETUP.md`. This is scheduled snapshot analysis, not real-world sensor monitoring.
