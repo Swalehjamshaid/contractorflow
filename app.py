@@ -737,12 +737,20 @@ def health():
     return {'status': 'ok', 'service': 'contractorflow'}
 
 
+def _clean_env_value(name: str, default: str = '') -> str:
+    """Read Railway variables safely, tolerating accidental .env quote wrapping."""
+    value = str(os.getenv(name, default) or '').strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
+        value = value[1:-1].strip()
+    return value
+
+
 def _groq_chat_completion(messages, *, max_tokens=1400, temperature=0.2):
     """Single-model Groq gateway shared by every ContractorFlow AI feature."""
-    api_key = os.getenv('GROQ_API_KEY', '').strip()
+    api_key = _clean_env_value('GROQ_API_KEY')
     if not api_key:
-        raise RuntimeError('GROQ_API_KEY is not configured in Railway Variables.')
-    model = os.getenv('GROQ_MODEL', 'openai/gpt-oss-120b').strip()
+        raise RuntimeError('GROQ_API_KEY is missing. Add a valid key in Railway Variables.')
+    model = _clean_env_value('GROQ_MODEL', 'openai/gpt-oss-120b') or 'openai/gpt-oss-120b'
     payload = json.dumps({
         'model': model,
         'messages': messages,
@@ -755,9 +763,37 @@ def _groq_chat_completion(messages, *, max_tokens=1400, temperature=0.2):
         headers={'Authorization': f'Bearer {api_key}', 'Content-Type': 'application/json'},
         method='POST',
     )
-    with urllib.request.urlopen(req, timeout=45) as response:
-        data = json.loads(response.read().decode())
-    return data['choices'][0]['message']['content'], model
+    try:
+        with urllib.request.urlopen(req, timeout=45) as response:
+            data = json.loads(response.read().decode())
+    except urllib.error.HTTPError as error:
+        detail = error.read().decode('utf-8', errors='replace')
+        try:
+            parsed = json.loads(detail)
+            err = parsed.get('error')
+            detail = (err.get('message') if isinstance(err, dict) else None) or parsed.get('message') or detail
+        except Exception:
+            pass
+        logger.error('Groq API rejected request: HTTP %s; model=%s; detail=%s',
+                     error.code, model, str(detail)[:600])
+        raise RuntimeError(f'Groq API returned HTTP {error.code}: {str(detail)[:300]}') from None
+    except urllib.error.URLError as error:
+        reason = getattr(error, 'reason', None)
+        reason_name = type(reason).__name__ if reason is not None else 'ConnectionError'
+        logger.error('Groq API connection failed: reason_type=%s', reason_name)
+        raise RuntimeError(f'Cannot connect to Groq API ({reason_name}). Check Railway outbound networking.') from None
+    except (TimeoutError, json.JSONDecodeError) as error:
+        logger.error('Groq API response failed: %s', type(error).__name__)
+        raise RuntimeError(f'Groq API response error: {type(error).__name__}') from None
+
+    try:
+        content = data['choices'][0]['message']['content']
+    except (KeyError, IndexError, TypeError):
+        logger.error('Groq API returned an unexpected response shape; model=%s', model)
+        raise RuntimeError('Groq returned an unexpected response. Check the selected model and provider response.') from None
+    if not isinstance(content, str) or not content.strip():
+        raise RuntimeError('Groq returned an empty response. Please retry.')
+    return content, model
 
 
 def _groq_project_snapshot(s, user, project):
@@ -1641,29 +1677,69 @@ async def upload_project_document(
 
 @app.post('/projects/{pid}/delete')
 def delete_project(pid: int, request: Request, confirm_name: str = Form(...), s: Session = Depends(db)):
+    """Delete one project and all project-scoped records in a single transaction.
+
+    Child rows are deleted in FK-safe order. This intentionally leaves company,
+    user, customer/vendor directory and every other project's records untouched.
+    """
     u = require_user(request, s)
     if u.role not in ['owner_admin', 'operations_manager', 'project_manager']:
         raise HTTPException(403, 'Not permitted')
     p = project_for(s, u, pid)
     if confirm_name.strip() != p.name:
         raise HTTPException(400, 'Project name confirmation did not match. Nothing was deleted.')
-    invoice_ids = list(s.scalars(select(Invoice.id).where(Invoice.company_id == u.company_id, Invoice.project_id == pid)))
-    for iid in invoice_ids:
-        for payment in list(s.scalars(select(Payment).where(Payment.company_id == u.company_id, Payment.invoice_id == iid))):
-            s.delete(payment)
-    for obj in list(s.scalars(select(ProjectAIPlanItem).where(ProjectAIPlanItem.company_id == u.company_id, ProjectAIPlanItem.project_id == pid))):
-        s.delete(obj)
-    # Legacy project_documents installations may store ownership IDs as TEXT.
-    for doc in list(s.scalars(select(ProjectDocument).where(
-        cast(ProjectDocument.company_id, String) == str(u.company_id),
-        cast(ProjectDocument.project_id, String) == str(pid)
-    ))):
-        s.delete(doc)
-    for model in (EstimateLine, ProjectEstimate, Task, WorkPackage, DailyReport, ChangeOrder, Expense, Invoice, ProjectEntry):
-        for obj in list(s.scalars(select(model).where(model.company_id == u.company_id, model.project_id == pid))):
-            s.delete(obj)
-    s.delete(p)
-    s.commit()
+
+    try:
+        # Payment has no project_id; remove payments belonging to this project's invoices first.
+        invoice_ids = list(s.scalars(select(Invoice.id).where(
+            Invoice.company_id == u.company_id, Invoice.project_id == pid
+        )))
+        if invoice_ids:
+            s.query(Payment).filter(
+                Payment.company_id == u.company_id, Payment.invoice_id.in_(invoice_ids)
+            ).delete(synchronize_session=False)
+
+        # Remove audit rows that carry a project FK, otherwise they can block deletion.
+        s.query(AuditEvent).filter(
+            AuditEvent.company_id == u.company_id, AuditEvent.project_id == pid
+        ).delete(synchronize_session=False)
+
+        # AI plan items reference both their parent item and, after approval, a task.
+        # A single scoped SQL DELETE removes the self-referencing tree atomically.
+        s.query(ProjectAIPlanItem).filter(
+            ProjectAIPlanItem.company_id == u.company_id,
+            ProjectAIPlanItem.project_id == pid
+        ).delete(synchronize_session=False)
+
+        # Delete estimate detail before estimate headers.
+        s.query(EstimateLine).filter(
+            EstimateLine.company_id == u.company_id, EstimateLine.project_id == pid
+        ).delete(synchronize_session=False)
+
+        # Legacy project_documents installations may store ownership IDs as TEXT.
+        s.query(ProjectDocument).filter(
+            cast(ProjectDocument.company_id, String) == str(u.company_id),
+            cast(ProjectDocument.project_id, String) == str(pid)
+        ).delete(synchronize_session=False)
+
+        # All remaining project-scoped tables, including controls that were missing
+        # from earlier deletion logic (milestones, risks, RFIs, inspections, punch items).
+        for model in (
+            ProjectMilestone, ProjectRisk, ProjectRFI, ProjectInspection, PunchItem,
+            Task, WorkPackage, DailyReport, ChangeOrder, Expense, Invoice,
+            ProjectEntry, ProjectEstimate,
+        ):
+            s.query(model).filter(
+                model.company_id == u.company_id, model.project_id == pid
+            ).delete(synchronize_session=False)
+
+        s.delete(p)
+        s.commit()
+    except Exception:
+        s.rollback()
+        logger.exception('Project deletion failed for project_id=%s company_id=%s', pid, u.company_id)
+        raise HTTPException(500, 'Project deletion failed. No changes were committed. Check Railway logs for the database constraint or table error.')
+
     return RedirectResponse('/dashboard?deleted=1', 303)
 
 
