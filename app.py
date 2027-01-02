@@ -181,6 +181,18 @@ class ProjectAIPlanItem(Base):
 
 
 
+class AIProjectReview(Base):
+    """Persisted, human-reviewed AI 360 project health and delivery report."""
+    __tablename__ = 'ai_project_reviews'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    company_id: Mapped[int] = mapped_column(ForeignKey('companies.id'), index=True)
+    project_id: Mapped[int] = mapped_column(ForeignKey('projects.id'), index=True)
+    created_by: Mapped[int] = mapped_column(ForeignKey('users.id'))
+    model: Mapped[str] = mapped_column(String(120), default='')
+    report: Mapped[str] = mapped_column(Text, default='')
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
 class AIProjectAlert(Base):
     """Deduplicated alerts produced by the scheduled project monitor."""
     __tablename__ = 'ai_project_alerts'
@@ -1416,9 +1428,84 @@ def project_detail(pid: int, request: Request, s: Session = Depends(db)):
         invoice_paid = sum(float(x.amount or 0) for x in s.scalars(select(Payment).where(Payment.company_id == u.company_id, Payment.invoice_id == inv.id)))
         paid += invoice_paid
         invoice_balances.append({'invoice': inv, 'paid': invoice_paid, 'balance': max(float(inv.amount or 0) - invoice_paid, 0)})
+    ai_360_review = s.scalar(select(AIProjectReview).where(
+        AIProjectReview.company_id == u.company_id, AIProjectReview.project_id == pid
+    ).order_by(AIProjectReview.created_at.desc()).limit(1))
     # Render the project workspace with only records belonging to this project.
-    return page(request, 'project_detail.html', user=u, project=p, tasks=tasks, work_packages=work_packages, line_revenue=line_revenue, line_cost=line_cost, total_profit_loss=total_profit_loss, line_margin=line_margin, reports=reports, changes=changes, expenses=expenses, invoices=invoices, invoice_balances=invoice_balances, documents=documents, progress=progress, completed=completed, task_count=len(tasks), spent=spent, invoiced=invoiced, paid=paid, outstanding=max(invoiced-paid, 0), task_revenue=task_revenue, task_budget_cost=task_budget_cost, task_actual_cost=task_actual_cost, task_committed_cost=task_committed_cost, task_profit=task_profit, project_entries=project_entries, estimate_entries=estimate_entries, project_estimates=project_estimates, estimate_totals=estimate_totals, procurement_entries=procurement_entries, workforce_entries=workforce_entries, ai_plan_stages=ai_plan_stages, ai_plan_map=ai_plan_map, pending_ai_interview=request.session.get(f'ai_interview_{pid}'), ai_project_alerts=ai_project_alerts, title='Project details', can_manage=u.role in ['owner_admin','operations_manager','project_manager'])
+    return page(request, 'project_detail.html', user=u, project=p, tasks=tasks, work_packages=work_packages, line_revenue=line_revenue, line_cost=line_cost, total_profit_loss=total_profit_loss, line_margin=line_margin, reports=reports, changes=changes, expenses=expenses, invoices=invoices, invoice_balances=invoice_balances, documents=documents, progress=progress, completed=completed, task_count=len(tasks), spent=spent, invoiced=invoiced, paid=paid, outstanding=max(invoiced-paid, 0), task_revenue=task_revenue, task_budget_cost=task_budget_cost, task_actual_cost=task_actual_cost, task_committed_cost=task_committed_cost, task_profit=task_profit, project_entries=project_entries, estimate_entries=estimate_entries, project_estimates=project_estimates, estimate_totals=estimate_totals, procurement_entries=procurement_entries, workforce_entries=workforce_entries, ai_plan_stages=ai_plan_stages, ai_plan_map=ai_plan_map, pending_ai_interview=request.session.get(f'ai_interview_{pid}'), ai_project_alerts=ai_project_alerts, ai_360_review=ai_360_review, title='Project details', can_manage=u.role in ['owner_admin','operations_manager','project_manager'])
 
+
+
+@app.post('/projects/{pid}/ai-360-review')
+def generate_ai_360_project_review(pid: int, request: Request, s: Session = Depends(db)):
+    """Analyse the current tenant-scoped project records and persist a 360° report."""
+    u = require_user(request, s)
+    if u.role not in ['owner_admin', 'operations_manager', 'project_manager']:
+        raise HTTPException(403, 'Not permitted')
+    p = project_for(s, u, pid)
+    tasks = list(s.scalars(select(Task).where(Task.company_id == u.company_id, Task.project_id == pid)))
+    packages = list(s.scalars(select(WorkPackage).where(WorkPackage.company_id == u.company_id, WorkPackage.project_id == pid)))
+    expenses = list(s.scalars(select(Expense).where(Expense.company_id == u.company_id, Expense.project_id == pid)))
+    invoices = list(s.scalars(select(Invoice).where(Invoice.company_id == u.company_id, Invoice.project_id == pid)))
+    entries = list(s.scalars(select(ProjectEntry).where(ProjectEntry.company_id == u.company_id, ProjectEntry.project_id == pid)))
+    changes = list(s.scalars(select(ChangeOrder).where(ChangeOrder.company_id == u.company_id, ChangeOrder.project_id == pid)))
+    reports = list(s.scalars(select(DailyReport).where(DailyReport.company_id == u.company_id, DailyReport.project_id == pid).order_by(DailyReport.id.desc()).limit(12)))
+    plan_items = list(s.scalars(select(ProjectAIPlanItem).where(ProjectAIPlanItem.company_id == u.company_id, ProjectAIPlanItem.project_id == pid)))
+    risks = list(s.scalars(select(AIProjectAlert).where(AIProjectAlert.company_id == u.company_id, AIProjectAlert.project_id == pid, AIProjectAlert.status == 'open')))
+    payload = {
+        'project': {'name': p.name, 'client': p.client, 'location': p.address, 'budget_or_contract_value': p.budget,
+                    'start_date': p.start_date, 'target_end_date': p.end_date, 'status': p.status},
+        'tasks': [{'title': x.title, 'description': x.description, 'status': x.status, 'budget_cost': x.budget_cost,
+                   'actual_cost': x.actual_cost, 'committed_cost': x.committed_cost} for x in tasks[:250]],
+        'work_packages': [{'scope': x.title, 'subcontractor': x.subcontractor, 'contract_value': x.contract_value,
+                           'budget_cost': x.budget_cost, 'actual_cost': x.actual_cost, 'progress': x.progress,
+                           'status': x.status, 'start': x.start_date, 'finish': x.end_date} for x in packages[:150]],
+        'expenses': [{'category': x.category, 'description': x.description, 'amount': x.amount, 'date': x.expense_date} for x in expenses[:200]],
+        'invoices': [{'number': x.invoice_number, 'description': x.description, 'amount': x.amount, 'due': x.due_date, 'status': x.status} for x in invoices[:150]],
+        'project_registers': [{'type': x.entry_type, 'title': x.title, 'category': x.category, 'party_or_vendor': x.party,
+                               'quantity': x.quantity, 'unit': x.unit, 'unit_cost': x.unit_cost, 'amount': x.amount,
+                               'status': x.status, 'date': x.entry_date, 'due_date': x.due_date} for x in entries[:250]],
+        'change_orders': [{'title': x.title, 'amount': x.amount, 'status': x.status, 'details': x.details} for x in changes[:100]],
+        'recent_daily_reports': [{'date': x.report_date, 'weather': x.weather, 'work_done': x.work_done,
+                                  'labor_hours': x.labor_hours, 'materials': x.materials, 'equipment': x.equipment} for x in reports],
+        'ai_plan': [{'type': x.item_type, 'title': x.title, 'description': x.description, 'cost_category': x.cost_category,
+                     'estimated_cost': x.estimated_cost, 'trade': x.suggested_trade, 'start': x.start_date, 'finish': x.end_date,
+                     'duration_days': x.duration_days, 'dependency': x.dependency, 'status': x.status} for x in plan_items[:300]],
+        'open_ai_alerts': [{'severity': x.severity, 'title': x.title, 'details': x.details} for x in risks[:100]],
+    }
+    prompt = f"""Create a 360-degree construction project control review for a US construction contractor using ONLY the supplied project snapshot.
+Return a clear, actionable report with these headings:
+1. Executive health summary and confidence/data gaps
+2. Scope and contract alignment
+3. Schedule: milestones, dependencies, late/at-risk work, critical path questions (do not invent dates)
+4. Cost: budget, committed, actual, forecast gaps; identify missing numbers and possible double counting
+5. Estimate/BOQ and change-order exposure
+6. Procurement and vendor coverage: long-lead items, missing quotes, vendor assignment gaps
+7. Workforce and equipment readiness
+8. Field progress, daily reports and quality/inspection evidence
+9. Permits, safety, insurance, licensing and US jurisdiction-specific compliance items requiring human verification
+10. Cash flow: invoices, payment status and upcoming obligations
+11. Top risks ranked by severity, evidence and recommended owner/action
+12. Next 7-day action plan and decisions required from project owner
+13. Missing information questions, ordered by importance
+Distinguish recorded facts from inferences and recommendations. Never fabricate costs, vendor names, code requirements, inspection results, dates or completion percentages. State that cost and schedule forecasts are indicative only. Do not provide legal, engineering, tax or safety certification. Do not change records or approve anything.
+PROJECT SNAPSHOT JSON:
+{json.dumps(payload, ensure_ascii=False, default=str)[:42000]}"""
+    try:
+        report, model = _groq_chat_completion([
+            {'role': 'system', 'content': 'You are ContractorFlow 360, a rigorous construction project controls analyst. Be evidence-led and transparent about missing data.'},
+            {'role': 'user', 'content': prompt}
+        ], max_tokens=6500, temperature=0.15)
+        review = AIProjectReview(company_id=u.company_id, project_id=pid, created_by=u.id,
+                                 model=model, report=report[:30000])
+        s.add(review)
+        s.commit()
+        request.session['notice'] = 'Groq completed and saved a new 360° project review.'
+    except Exception as exc:
+        s.rollback()
+        logger.exception('AI 360 project review failed for project %s', pid)
+        request.session['notice'] = f'AI 360 review failed: {str(exc)[:220]}'
+    return RedirectResponse(f'/projects/{pid}#ai-360', 303)
 
 
 def _extract_document_text(path: Path, filename: str) -> str:

@@ -7,7 +7,7 @@
  <div><span>Task profit to date</span><b class="{{'positive' if task_profit >= 0 else 'negative'}}">${{'{:,.2f}'.format(task_profit)}}</b></div>
 </div>
 <nav class="project-workspace-nav" aria-label="Project workspace sections">
- <a href="#project-line">Overview</a><a href="#work-packages">Tasks</a><a href="#estimating">Estimating</a><a href="#procurement">Procurement</a><a href="#workforce">Workforce</a><a href="#daily-logs">Daily logs</a><a href="#change-orders">Change orders</a><a href="#expenses">Expenses</a><a href="#invoices">Invoices</a><a href="#payments">Payments</a><a href="#documents">Documents</a><a href="/projects/{{project.id}}/controls">Project controls</a>
+ <a href="#ai-360">AI Project 360</a><a href="#project-line">Overview</a><a href="#work-packages">Tasks</a><a href="#estimating">Estimating</a><a href="#procurement">Procurement</a><a href="#workforce">Workforce</a><a href="#daily-logs">Daily logs</a><a href="#change-orders">Change orders</a><a href="#expenses">Expenses</a><a href="#invoices">Invoices</a><a href="#payments">Payments</a><a href="#documents">Documents</a><a href="/projects/{{project.id}}/controls">Project controls</a>
 </nav>
 <section class="surface-card" id="ai-task-planner" style="margin:22px 0">
  <div class="section-title compact"><div><div class="eyebrow">GROQ AI CONSTRUCTION PLANNER</div><h2>Describe the task — AI designs the stages and subtasks</h2><p class="muted">First enter the main construction task you want to deliver. Groq breaks that task into ordered stages and actionable subtasks, proposes quantities and cost allowances, and suggests subcontractor trades. Review the draft before approving it.</p></div><span class="count-pill">Single Groq model</span></div>
@@ -39,6 +39,24 @@
  </div>
  {% endfor %}
  {% else %}<p class="muted">No open AI monitoring alerts for this project.</p>{% endif %}
+</section>
+<section class="surface-card" id="ai-360" style="margin:22px 0;padding:18px">
+ <div class="section-title compact"><div><div class="eyebrow">CONTRACTORFLOW · AI PROJECT 360</div><h2>Whole-project intelligence and control tower</h2>
+ <p class="muted">Ask Groq to review the latest saved project records across scope, schedule, cost, procurement, vendors, workforce, field progress, changes, invoices, risks and closeout.</p></div><span class="count-pill">AI control tower</span></div>
+ <div class="project-hero-metrics" style="margin:14px 0">
+  <div><span>Tasks</span><b>{{task_count}}</b><small>{{completed}} completed · {{progress}}%</small></div>
+  <div><span>Budget / contract</span><b>${{'{:,.2f}'.format(project.budget or 0)}}</b><small>Project record</small></div>
+  <div><span>Recorded expenses</span><b>${{'{:,.2f}'.format(spent)}}</b><small>Expense register</small></div>
+  <div><span>Invoiced / paid</span><b>${{'{:,.2f}'.format(invoiced)}} / ${{'{:,.2f}'.format(paid)}}</b><small>Invoice and payment registers</small></div>
+ </div>
+ {% if can_manage %}<form method="post" action="/projects/{{project.id}}/ai-360-review"><button class="button form-submit">✦ Generate / refresh AI 360 project review</button></form>{% endif %}
+ {% if ai_360_review %}
+ <div class="ai-stage-card" style="margin-top:16px">
+  <div class="ai-stage-head"><div><span class="eyebrow">SAVED AI REVIEW · {{ai_360_review.created_at.strftime('%Y-%m-%d %H:%M') if ai_360_review.created_at else ''}} · {{ai_360_review.model}}</span><h3>Project health, gaps and next actions</h3></div></div>
+  <div style="white-space:pre-wrap;line-height:1.65;overflow-wrap:anywhere">{{ai_360_review.report}}</div>
+ </div>
+ {% else %}<p class="muted" style="margin-top:12px">No saved 360° review yet. Generate one after entering project information so Groq can analyse the actual database records.</p>{% endif %}
+ <p class="muted" style="font-size:.82rem;margin-top:12px">AI analysis is advisory. It does not approve budgets, hire vendors, issue payments, certify safety, or replace licensed US professionals. Refresh the review after important project updates.</p>
 </section>
 <section class="surface-card project-line-panel" id="project-line" style="margin:22px 0;overflow:hidden">
  <div class="section-title compact"><div><div class="eyebrow">PROJECT 360° · SINGLE LINE VIEW</div><h2>Contract giver → Main contract → Subvendors → Work stages → Profit / Loss → Completion</h2><p class="muted">Each stage is linked to its subcontractor, financials and progress. Scroll horizontally on smaller screens.</p></div>{% if can_manage %}<a class="button" href="#add-work-package">＋ Add line item</a>{% endif %}</div>

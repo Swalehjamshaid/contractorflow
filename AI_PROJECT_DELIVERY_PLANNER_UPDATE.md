@@ -30,3 +30,11 @@
 - `tests_all_links.py` passed in the available environment.
 - The focused planner/workspace/estimate test scripts could not be run here because the execution environment lacks the `pwdlib` dependency. Install `requirements.txt` and run the listed test scripts in a clean environment before production deployment.
 - No live Groq request, Brevo email, Railway deployment or production PostgreSQL migration was performed in this session.
+
+
+## AI Project 360 control tower (2027-01-02)
+- Added a project-scoped **AI Project 360** panel to the project workspace.
+- An authorised manager can request a fresh Groq review of current project database records covering scope, tasks, work packages, budget/actual/committed cost fields, expenses, invoices, procurement/workforce registers, change orders, recent daily reports, AI plan dates/dependencies, and open AI alerts.
+- Groq produces an evidence-led report covering project health, scope/contract alignment, schedule and dependencies, cost exposure, BOQ/change orders, procurement/vendor gaps, workforce/equipment, field progress, quality/inspection evidence, permits/safety/compliance questions, cash flow, risks and a next-seven-day action plan.
+- Each generated review is saved in the additive `ai_project_reviews` table and the latest report appears in the project workspace. The report is a snapshot; refresh after records change.
+- The review is advisory only. It cannot approve records, make payments, appoint vendors, certify compliance, or replace a licensed professional. The AI only sees the bounded, company/project-scoped snapshot prepared by the backend.

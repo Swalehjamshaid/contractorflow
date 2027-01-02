@@ -40,3 +40,12 @@ def test_legacy_project_document_ids_are_compared_as_text():
     # Project deletion removes AI plan rows and legacy document rows before parent project deletion.
     assert "select(ProjectAIPlanItem)" in source
     assert "select(ProjectDocument)" in source
+
+
+def test_ai_project_360_review_route_and_persistence_model():
+    assert 'ai_project_reviews' in inspect(app.engine).get_table_names()
+    paths = {r.path for r in app.app.routes}
+    assert '/projects/{pid}/ai-360-review' in paths
+    html = Path('templates/project_detail.html').read_text()
+    assert 'AI Project 360' in html
+    assert 'Generate / refresh AI 360 project review' in html

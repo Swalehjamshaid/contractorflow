@@ -170,3 +170,5 @@ Set `GROQ_API_KEY` and `GROQ_MODEL=openai/gpt-oss-120b` in Railway Variables. Do
 
 ## AI project delivery planner update (2027-01-02)
 See `AI_PROJECT_DELIVERY_PLANNER_UPDATE.md` for the expanded Groq interview, timeline, cost and vendor-trade planning workflow and its production limitations.
+
+The **AI Project 360 control tower** analyses current project-scoped records and saves a review covering schedule, costs, procurement, workforce, risks, cash flow and next actions. See `AI_PROJECT_DELIVERY_PLANNER_UPDATE.md`.
