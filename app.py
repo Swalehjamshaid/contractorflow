@@ -193,6 +193,23 @@ class ProjectAIPlanItem(Base):
 
 
 
+class AIProjectInterview(Base):
+    """Durable questionnaire and owner answers scoped to one project."""
+    __tablename__ = 'ai_project_interviews'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    company_id: Mapped[int] = mapped_column(ForeignKey('companies.id'), index=True)
+    project_id: Mapped[int] = mapped_column(ForeignKey('projects.id'), index=True)
+    created_by: Mapped[int] = mapped_column(ForeignKey('users.id'))
+    task_name: Mapped[str] = mapped_column(String(200), default='')
+    project_scope: Mapped[str] = mapped_column(Text, default='')
+    questionnaire_json: Mapped[str] = mapped_column(Text, default='[]')
+    answers_json: Mapped[str] = mapped_column(Text, default='{}')
+    status: Mapped[str] = mapped_column(String(30), default='draft')
+    model: Mapped[str] = mapped_column(String(120), default='')
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
 class AIProjectReview(Base):
     """Persisted, human-reviewed AI 360 project health and delivery report."""
     __tablename__ = 'ai_project_reviews'
@@ -1453,7 +1470,7 @@ def project_detail(pid: int, request: Request, s: Session = Depends(db)):
     ).order_by(AIProjectReview.created_at.desc()).limit(1))
     # Render the project workspace with only records belonging to this project.
     ai_notice = request.session.pop('notice', None)
-    return page(request, 'project_detail.html', user=u, project=p, ai_notice=ai_notice, tasks=tasks, work_packages=work_packages, line_revenue=line_revenue, line_cost=line_cost, total_profit_loss=total_profit_loss, line_margin=line_margin, reports=reports, changes=changes, expenses=expenses, invoices=invoices, invoice_balances=invoice_balances, documents=documents, progress=progress, completed=completed, task_count=len(tasks), spent=spent, invoiced=invoiced, paid=paid, outstanding=max(invoiced-paid, 0), task_revenue=task_revenue, task_budget_cost=task_budget_cost, task_actual_cost=task_actual_cost, task_committed_cost=task_committed_cost, task_profit=task_profit, project_entries=project_entries, estimate_entries=estimate_entries, project_estimates=project_estimates, estimate_totals=estimate_totals, procurement_entries=procurement_entries, workforce_entries=workforce_entries, ai_plan_stages=ai_plan_stages, ai_plan_map=ai_plan_map, pending_ai_interview=request.session.get(f'ai_interview_{pid}'), ai_project_alerts=ai_project_alerts, ai_360_review=ai_360_review, title='Project details', can_manage=u.role in ['owner_admin','operations_manager','project_manager'])
+    return page(request, 'project_detail.html', user=u, project=p, ai_notice=ai_notice, tasks=tasks, work_packages=work_packages, line_revenue=line_revenue, line_cost=line_cost, total_profit_loss=total_profit_loss, line_margin=line_margin, reports=reports, changes=changes, expenses=expenses, invoices=invoices, invoice_balances=invoice_balances, documents=documents, progress=progress, completed=completed, task_count=len(tasks), spent=spent, invoiced=invoiced, paid=paid, outstanding=max(invoiced-paid, 0), task_revenue=task_revenue, task_budget_cost=task_budget_cost, task_actual_cost=task_actual_cost, task_committed_cost=task_committed_cost, task_profit=task_profit, project_entries=project_entries, estimate_entries=estimate_entries, project_estimates=project_estimates, estimate_totals=estimate_totals, procurement_entries=procurement_entries, workforce_entries=workforce_entries, ai_plan_stages=ai_plan_stages, ai_plan_map=ai_plan_map, pending_ai_interview=request.session.get(f'ai_interview_{pid}'), pending_ai_questionnaire=(lambda d: {'questions': json.loads(d.questionnaire_json or '[]'), 'answers': json.loads(d.answers_json or '{}'), 'status': d.status, 'id': d.id} if d else None)(s.scalar(select(AIProjectInterview).where(AIProjectInterview.id == request.session.get(f'ai_questionnaire_{pid}'), AIProjectInterview.company_id == u.company_id, AIProjectInterview.project_id == pid)) if request.session.get(f'ai_questionnaire_{pid}') else None), ai_project_alerts=ai_project_alerts, ai_360_review=ai_360_review, title='Project details', can_manage=u.role in ['owner_admin','operations_manager','project_manager'])
 
 
 
@@ -1659,6 +1676,77 @@ def print_project_estimate(pid: int, estimate_id: int, request: Request, s: Sess
 
 
 
+@app.post('/projects/{pid}/ai-plan/questionnaire')
+def start_project_ai_questionnaire(pid: int, request: Request, task_name: str = Form(...),
+                                   project_scope: str = Form(''), s: Session = Depends(db)):
+    """Generate one complete project-specific questionnaire in a single Groq call."""
+    u = require_user(request, s)
+    if u.role not in ['owner_admin', 'operations_manager', 'project_manager']:
+        raise HTTPException(403, 'Not permitted')
+    p = project_for(s, u, pid)
+    task_name, project_scope = task_name.strip()[:200], project_scope.strip()[:8000]
+    if not task_name:
+        request.session['notice'] = 'Please enter the main project scope.'
+        return RedirectResponse(f'/projects/{pid}#ai-task-planner', 303)
+    prompt = f"""Create a complete, easy-to-fill construction planning questionnaire.
+PROJECT: {p.name}; CLIENT: {p.client or 'Not supplied'}; LOCATION: {p.address or 'Not supplied'}; CURRENCY: {p.currency_code or 'USD'}.
+MAIN SCOPE: {task_name}
+KNOWN DETAILS: {project_scope}
+Return ONLY JSON: {{"sections":[{{"title":"...","description":"...","questions":[{{"id":"stable_snake_case_id","question":"...","why":"...","example":"...","required":true}}]}}]}}.
+This is ONE consolidated form, not one-question-at-a-time chat. Group questions by scope, stages/tasks, quantities/specifications, materials, labour/crew, equipment, vendors and contacts, task-level quotes/contracts, dependencies, working calendar, start/finish constraints, durations, milestones, procurement lead times, inspections/permits/safety and unknowns. Ask the owner to list EACH separate task and subtask, and capture vendor, cost and schedule for each task where applicable. Use plain language and give every question a short example answer. Make it specific to this project's scope, 12-24 questions total, no irrelevant questions. Never assume missing facts."""
+    try:
+        raw, model = _groq_chat_completion([{'role':'system','content':'Return valid JSON only. Build a practical complete form.'},{'role':'user','content':prompt}], max_tokens=5000, temperature=0.15)
+        data = json.loads(re.sub(r'^```(?:json)?\s*|\s*```$', '', raw.strip(), flags=re.I))
+        sections = data.get('sections') or []
+        questions = []
+        for section in sections[:10]:
+            if not isinstance(section, dict): continue
+            for q in (section.get('questions') or [])[:30]:
+                if isinstance(q, dict) and str(q.get('question','')).strip():
+                    questions.append({'id':str(q.get('id') or f'q{len(questions)+1}')[:80], 'section':str(section.get('title') or 'Project details')[:120], 'question':str(q['question'])[:700], 'why':str(q.get('why') or '')[:300], 'example':str(q.get('example') or '')[:500], 'required':bool(q.get('required',False))})
+        if not 1 <= len(questions) <= 60: raise ValueError('Groq did not return a usable questionnaire.')
+        draft = AIProjectInterview(company_id=u.company_id, project_id=pid, created_by=u.id, task_name=task_name, project_scope=project_scope, questionnaire_json=json.dumps(questions,ensure_ascii=False), answers_json='{}', status='draft', model=model)
+        s.add(draft); s.commit()
+        request.session[f'ai_questionnaire_{pid}'] = draft.id
+        request.session['notice'] = f'Groq created {len(questions)} project-specific questions. Your questionnaire is saved as a draft in PostgreSQL.'
+    except Exception as exc:
+        s.rollback(); logger.exception('AI questionnaire generation failed for project %s', pid)
+        request.session['notice'] = f'Groq could not create the questionnaire: {str(exc)[:220]}'
+    return RedirectResponse(f'/projects/{pid}#ai-task-planner', 303)
+
+
+@app.post('/projects/{pid}/ai-plan/questionnaire/save')
+async def save_project_ai_questionnaire(pid: int, request: Request, s: Session = Depends(db)):
+    """Save all questionnaire answers durably before asking Groq to plan."""
+    u = require_user(request, s)
+    if u.role not in ['owner_admin', 'operations_manager', 'project_manager']:
+        raise HTTPException(403, 'Not permitted')
+    project_for(s, u, pid)
+    draft_id = request.session.get(f'ai_questionnaire_{pid}')
+    draft = s.scalar(select(AIProjectInterview).where(AIProjectInterview.id == draft_id, AIProjectInterview.company_id == u.company_id, AIProjectInterview.project_id == pid)) if draft_id else None
+    if not draft:
+        request.session['notice'] = 'Questionnaire draft not found. Please generate it again.'
+        return RedirectResponse(f'/projects/{pid}#ai-task-planner', 303)
+    form = await request.form()
+    questions = json.loads(draft.questionnaire_json or '[]')
+    answers = {}
+    missing = []
+    for i, q in enumerate(questions):
+        value = str(form.get(f'answer_{i}', '')).strip()[:5000]
+        answers[q['id']] = value
+        if q.get('required') and not value: missing.append(i+1)
+    draft.answers_json = json.dumps(answers, ensure_ascii=False)
+    draft.status = 'answered' if not missing else 'draft'
+    draft.updated_at = datetime.utcnow()
+    s.commit()
+    request.session[f'ai_interview_{pid}'] = {'task_name':draft.task_name, 'project_scope':draft.project_scope, 'questions':[{'question':q['question'],'hint':q.get('why','')} for q in questions], 'answers':[{'question':q['question'],'answer':answers.get(q['id'],'') or 'Not sure yet'} for q in questions], 'current_index':len(questions), 'ready_for_plan':True, 'model':draft.model, 'interview_id':draft.id}
+    if missing:
+        request.session['notice'] = f'Your answers are saved in PostgreSQL. Please complete required questions: {", ".join(map(str,missing[:12]))}.'
+    else:
+        request.session['notice'] = 'All questionnaire answers are saved in PostgreSQL. You can now generate the task-by-task AI plan.'
+    return RedirectResponse(f'/projects/{pid}#ai-task-planner', 303)
+
+
 @app.post('/projects/{pid}/ai-plan/questions')
 def start_project_ai_interview(pid: int, request: Request, task_name: str = Form(...),
                                project_scope: str = Form(''), s: Session = Depends(db)):
@@ -1775,8 +1863,15 @@ async def generate_project_ai_plan(pid: int, request: Request, s: Session = Depe
     p = project_for(s, u, pid)
     interview = request.session.get(f'ai_interview_{pid}')
     if not interview:
-        request.session['notice'] = 'Start the Groq interview first.'
-        return RedirectResponse(f'/projects/{pid}#ai-task-planner', 303)
+        draft_id = request.session.get(f'ai_questionnaire_{pid}')
+        draft = s.scalar(select(AIProjectInterview).where(AIProjectInterview.id == draft_id, AIProjectInterview.company_id == u.company_id, AIProjectInterview.project_id == pid)) if draft_id else None
+        if draft and draft.status == 'answered':
+            qs, saved = json.loads(draft.questionnaire_json or '[]'), json.loads(draft.answers_json or '{}')
+            interview = {'task_name':draft.task_name, 'project_scope':draft.project_scope, 'questions':[{'question':q['question'],'hint':q.get('why','')} for q in qs], 'answers':[{'question':q['question'],'answer':saved.get(q['id'],'') or 'Not sure yet'} for q in qs], 'current_index':len(qs), 'ready_for_plan':True, 'model':draft.model, 'interview_id':draft.id}
+            request.session[f'ai_interview_{pid}'] = interview
+        else:
+            request.session['notice'] = 'Please complete and save the project questionnaire first.'
+            return RedirectResponse(f'/projects/{pid}#ai-task-planner', 303)
     form = await request.form()
     answers = list(interview.get('answers') or [])
     # Backward-compatible fallback for an interview created by an older app version.
@@ -1886,6 +1981,10 @@ Create 4–15 ordered stages and 2–10 actionable subtasks per stage. Include s
             raise ValueError('Groq returned no usable construction stages.')
         s.commit()
         request.session.pop(f'ai_interview_{pid}', None)
+        if interview.get('interview_id'):
+            saved_interview = s.scalar(select(AIProjectInterview).where(AIProjectInterview.id == interview['interview_id'], AIProjectInterview.company_id == u.company_id, AIProjectInterview.project_id == pid))
+            if saved_interview:
+                saved_interview.status = 'plan_generated'; saved_interview.updated_at = datetime.utcnow()
         missing = data.get('missing_information') or []
         request.session['notice'] = (f'Groq {model} saved {len(created)} draft stages to PostgreSQL. '
             'Review the tasks and approve each stage to add its subtasks to the Tasks register.' +
