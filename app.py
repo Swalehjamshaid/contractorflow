@@ -110,6 +110,7 @@ class Project(Base):
     client: Mapped[str] = mapped_column(String(180), default='')
     address: Mapped[str] = mapped_column(String(300), default='')
     budget: Mapped[float] = mapped_column(Float, default=0)
+    currency_code: Mapped[str] = mapped_column(String(3), default='USD')
     status: Mapped[str] = mapped_column(String(30), default='active')
     start_date: Mapped[str] = mapped_column(String(30), default='')
     end_date: Mapped[str] = mapped_column(String(30), default='')
@@ -1372,6 +1373,12 @@ def dashboard(request: Request, s: Session = Depends(db)):
             'expenses': s.scalar(select(func.coalesce(func.sum(Expense.amount), 0)).where(Expense.company_id == u.company_id)) or 0,
         }
         tasks = list(s.scalars(select(Task).where(Task.company_id == u.company_id).order_by(Task.id.desc()).limit(8)))
+        project_progress = {}
+        for project in projects:
+            project_tasks = list(s.scalars(select(Task).where(Task.company_id == u.company_id, Task.project_id == project.id)))
+            done_count = sum(1 for task in project_tasks if task.status == 'done')
+            project_progress[project.id] = {'done': done_count, 'total': len(project_tasks),
+                'percent': round(done_count / len(project_tasks) * 100) if project_tasks else 0}
     except Exception:
         # Keep the user signed in and expose a useful server-side traceback.
         # Roll back the failed transaction before returning a safe dashboard state.
@@ -1380,8 +1387,8 @@ def dashboard(request: Request, s: Session = Depends(db)):
         projects, users, tasks = [], [], []
         totals = {'projects': 0, 'tasks': 0, 'reports': 0, 'pending': 0, 'invoiced': 0, 'expenses': 0}
         notice = 'Some dashboard data could not be loaded. The error has been recorded for the administrator.'
-        return page(request, 'dashboard.html', user=u, projects=projects, users=users, tasks=tasks, totals=totals, roles=ROLES, notice=notice)
-    return page(request, 'dashboard.html', user=u, projects=projects, users=users, tasks=tasks, totals=totals, roles=ROLES)
+        return page(request, 'dashboard.html', user=u, projects=projects, users=users, tasks=tasks, project_progress={}, totals=totals, roles=ROLES, notice=notice)
+    return page(request, 'dashboard.html', user=u, projects=projects, users=users, tasks=tasks, project_progress=project_progress, totals=totals, roles=ROLES)
 
 
 
@@ -1656,7 +1663,7 @@ def start_project_ai_interview(pid: int, request: Request, task_name: str = Form
 PROJECT: {p.name}
 CLIENT: {p.client or 'Not provided'}
 LOCATION: {p.address or 'Not provided'}
-CONTRACT/BUDGET: {p.budget or 'Not provided'} (currency configured by company)
+CONTRACT/BUDGET: {p.budget or 'Not provided'} {p.currency_code or 'USD'}
 WORK DESCRIPTION: {task_name}
 OTHER NOTES: {project_scope[:5000]}
 Ask 5 to 10 high-value questions tailored to this exact scope. Do not ask questions whose answers are already present.
@@ -1676,12 +1683,41 @@ Return ONLY JSON: {{"questions":[{{"question":"...","hint":"..."}}]}}."""
             raise ValueError('Groq returned an invalid question set. Please try again.')
         request.session[f'ai_interview_{pid}'] = {
             'task_name': task_name, 'project_scope': project_scope[:5000],
-            'questions': questions, 'model': model
+            'questions': questions, 'answers': [], 'current_index': 0, 'model': model
         }
         request.session['notice'] = f'Groq prepared {len(questions)} project-specific questions. Answer them to build the plan.'
     except Exception as exc:
         logger.exception('Groq project interview failed for project %s', pid)
         request.session['notice'] = f'AI interview failed: {str(exc)[:220]}'
+    return RedirectResponse(f'/projects/{pid}#ai-task-planner', 303)
+
+
+@app.post('/projects/{pid}/ai-plan/answer')
+def answer_project_ai_interview(pid: int, request: Request, answer: str = Form(''), s: Session = Depends(db)):
+    """Save one friendly interview answer and reveal only the next Groq question."""
+    u = require_user(request, s)
+    if u.role not in ['owner_admin', 'operations_manager', 'project_manager']:
+        raise HTTPException(403, 'Not permitted')
+    project_for(s, u, pid)
+    key = f'ai_interview_{pid}'
+    interview = request.session.get(key)
+    if not interview:
+        request.session['notice'] = 'Please start the AI project setup again.'
+        return RedirectResponse(f'/projects/{pid}#ai-task-planner', 303)
+    questions = interview.get('questions') or []
+    index = int(interview.get('current_index', 0))
+    answers = list(interview.get('answers') or [])
+    if index >= len(questions):
+        return RedirectResponse(f'/projects/{pid}#ai-task-planner', 303)
+    value = answer.strip()[:5000]
+    if not value:
+        request.session['notice'] = 'Please answer this question, or enter “Not sure yet”.'
+        return RedirectResponse(f'/projects/{pid}#ai-task-planner', 303)
+    answers.append({'question': questions[index]['question'], 'answer': value})
+    interview['answers'] = answers
+    interview['current_index'] = index + 1
+    request.session[key] = interview
+    request.session['notice'] = 'Answer saved. Here is the next question.' if index + 1 < len(questions) else 'Great — you answered all questions. Generate your project tasks when ready.'
     return RedirectResponse(f'/projects/{pid}#ai-task-planner', 303)
 
 
@@ -1697,12 +1733,18 @@ async def generate_project_ai_plan(pid: int, request: Request, s: Session = Depe
         request.session['notice'] = 'Start the Groq interview first.'
         return RedirectResponse(f'/projects/{pid}#ai-task-planner', 303)
     form = await request.form()
-    answers = [{'question': q['question'],
-                'answer': str(form.get(f'question_{i}', '')).strip() or 'Not provided'}
-               for i, q in enumerate(interview['questions'])]
+    answers = list(interview.get('answers') or [])
+    # Backward-compatible fallback for an interview created by an older app version.
+    if not answers and interview.get('questions'):
+        answers = [{'question': q['question'],
+                    'answer': str(form.get(f'question_{i}', '')).strip() or 'Not provided'}
+                   for i, q in enumerate(interview['questions'])]
+    if len(answers) < len(interview.get('questions') or []):
+        request.session['notice'] = 'Please answer each AI question before generating the project plan.'
+        return RedirectResponse(f'/projects/{pid}#ai-task-planner', 303)
     prompt = f"""Create a detailed, logically sequenced construction Work Breakdown Structure.
 PROJECT: {p.name}; CLIENT: {p.client or 'Not provided'}; LOCATION: {p.address or 'Not provided'}.
-PROJECT CONTRACT/BUDGET: {p.budget or 'Not provided'}; company currency is authoritative.
+PROJECT CONTRACT/BUDGET: {p.budget or 'Not provided'} {p.currency_code or 'USD'}; use this project currency.
 MAIN SCOPE: {interview['task_name']}
 PROJECT NOTES: {interview.get('project_scope','')}
 OWNER ANSWERS: {json.dumps(answers, ensure_ascii=False)}
@@ -1799,6 +1841,49 @@ Create 4–15 ordered stages and 2–10 actionable subtasks per stage. Include s
         logger.exception('Groq project plan generation failed for project %s', pid)
         request.session['notice'] = f'AI plan was not saved: {str(exc)[:220]}'
     return RedirectResponse(f'/projects/{pid}#ai-task-planner', 303)
+
+
+@app.post('/projects/{pid}/ai-plan/approve-all')
+def approve_all_project_ai_plan(pid: int, request: Request, s: Session = Depends(db)):
+    """Approve all AI draft stages in one reviewed action, creating linked tasks and Project Line rows."""
+    u = require_user(request, s)
+    if u.role not in ['owner_admin', 'operations_manager', 'project_manager']:
+        raise HTTPException(403, 'Not permitted')
+    project_for(s, u, pid)
+    stages = list(s.scalars(select(ProjectAIPlanItem).where(
+        ProjectAIPlanItem.company_id == u.company_id, ProjectAIPlanItem.project_id == pid,
+        ProjectAIPlanItem.item_type == 'stage').order_by(ProjectAIPlanItem.id)))
+    if not stages:
+        request.session['notice'] = 'There are no AI stages to approve yet.'
+        return RedirectResponse(f'/projects/{pid}#ai-task-planner', 303)
+    for stage in stages:
+        children = list(s.scalars(select(ProjectAIPlanItem).where(
+            ProjectAIPlanItem.company_id == u.company_id, ProjectAIPlanItem.project_id == pid,
+            ProjectAIPlanItem.parent_id == stage.id, ProjectAIPlanItem.item_type == 'subtask').order_by(ProjectAIPlanItem.id)))
+        if stage.status == 'draft':
+            stage.status = 'approved'
+        for item in children:
+            if not item.linked_task_id:
+                linked = Task(company_id=u.company_id, project_id=pid, created_by=u.id,
+                    title=item.title[:200], description=(item.description or '')[:5000],
+                    budget_cost=max(float(item.estimated_cost or 0), 0), status='open')
+                s.add(linked); s.flush(); item.linked_task_id = linked.id
+            if item.status == 'draft': item.status = 'approved'
+        if not stage.linked_work_package_id:
+            count = s.scalar(select(func.count(WorkPackage.id)).where(
+                WorkPackage.company_id == u.company_id, WorkPackage.project_id == pid)) or 0
+            stage_budget = sum(max(float(x.estimated_cost or 0), 0) for x in children)
+            wp = WorkPackage(company_id=u.company_id, project_id=pid, sequence=count + 1,
+                title=stage.title[:200], subcontractor=(stage.subcontractor or '')[:180],
+                subcontractor_contact=(stage.vendor_contact or '')[:255],
+                contract_value=max(float(stage.vendor_contract_value or 0), 0),
+                budget_cost=stage_budget, actual_cost=0, progress=0, status='not_started',
+                start_date=stage.start_date or '', end_date=stage.end_date or '',
+                notes=(stage.description or '')[:5000])
+            s.add(wp); s.flush(); stage.linked_work_package_id = wp.id
+    s.commit()
+    request.session['notice'] = f'Approved {len(stages)} AI stages. All generated subtasks are now in the task dashboard and each stage is linked to Project Line.'
+    return RedirectResponse(f'/projects/{pid}#work-packages', 303)
 
 
 @app.post('/projects/{pid}/ai-plan/{plan_id}/approve')
@@ -1920,6 +2005,64 @@ def delete_contract_confirmed(pid: int, document_id: int, request: Request,
     return RedirectResponse(f'/projects/{pid}#documents', 303)
 
 
+@app.post('/projects/{pid}/currency')
+def update_project_currency(pid: int, request: Request, currency_code: str = Form('USD'), s: Session = Depends(db)):
+    u = require_user(request, s)
+    if u.role not in ['owner_admin', 'operations_manager', 'project_manager']:
+        raise HTTPException(403, 'Not permitted')
+    project = project_for(s, u, pid)
+    code = currency_code.strip().upper()
+    if code not in {'USD','PKR','CAD','AED','SAR','GBP','EUR'}:
+        raise HTTPException(400, 'Unsupported project currency')
+    project.currency_code = code
+    s.commit()
+    request.session['notice'] = f'Project currency updated to {code}. Existing amounts were not converted.'
+    return RedirectResponse(f'/projects/{pid}', 303)
+
+
+@app.post('/projects/{pid}/tasks/{tid}/status')
+def update_project_task_status(pid: int, tid: int, request: Request, status: str = Form(...), s: Session = Depends(db)):
+    """Update one task from its project dashboard with tenant/project isolation."""
+    u = require_user(request, s)
+    if u.role not in ['owner_admin', 'operations_manager', 'project_manager', 'site_supervisor']:
+        raise HTTPException(403, 'Not permitted')
+    project_for(s, u, pid)
+    if status not in {'open', 'in_progress', 'done', 'on_hold'}:
+        raise HTTPException(400, 'Invalid task status')
+    task = s.scalar(select(Task).where(Task.id == tid, Task.company_id == u.company_id, Task.project_id == pid))
+    if not task:
+        raise HTTPException(404, 'Task not found')
+    task.status = status
+    # Keep the AI stage and Project Line progress synchronized with individual task updates.
+    plan_item = s.scalar(select(ProjectAIPlanItem).where(
+        ProjectAIPlanItem.company_id == u.company_id, ProjectAIPlanItem.project_id == pid,
+        ProjectAIPlanItem.item_type == 'subtask', ProjectAIPlanItem.linked_task_id == task.id))
+    if plan_item and plan_item.parent_id:
+        stage = s.scalar(select(ProjectAIPlanItem).where(
+            ProjectAIPlanItem.company_id == u.company_id, ProjectAIPlanItem.project_id == pid,
+            ProjectAIPlanItem.id == plan_item.parent_id, ProjectAIPlanItem.item_type == 'stage'))
+        if stage:
+            children = list(s.scalars(select(ProjectAIPlanItem).where(
+                ProjectAIPlanItem.company_id == u.company_id, ProjectAIPlanItem.project_id == pid,
+                ProjectAIPlanItem.parent_id == stage.id, ProjectAIPlanItem.item_type == 'subtask')))
+            linked_ids = [child.linked_task_id for child in children if child.linked_task_id]
+            linked_tasks = list(s.scalars(select(Task).where(
+                Task.company_id == u.company_id, Task.project_id == pid, Task.id.in_(linked_ids)))) if linked_ids else []
+            done_count = sum(1 for linked in linked_tasks if linked.status == 'done')
+            stage_progress = round(done_count / len(children) * 100) if children else 0
+            stage.status = 'completed' if stage_progress == 100 else ('in_progress' if stage_progress else 'approved')
+            if stage.linked_work_package_id:
+                package = s.scalar(select(WorkPackage).where(
+                    WorkPackage.id == stage.linked_work_package_id,
+                    WorkPackage.company_id == u.company_id, WorkPackage.project_id == pid))
+                if package:
+                    package.progress = stage_progress
+                    package.status = 'done' if stage_progress == 100 else ('in_progress' if stage_progress else 'not_started')
+    s.commit()
+    request.session['notice'] = f'Task updated: {task.title} — {status.replace("_", " ").title()}.'
+    return RedirectResponse(f'/projects/{pid}#work-packages', 303)
+
+
 @app.post('/projects/{pid}/tasks')
 def add_project_task(
     pid: int, request: Request,
@@ -1997,6 +2140,8 @@ def update_work_package(
             for task in linked_tasks: task.status = 'done'
         elif progress > 0 or status == 'in_progress':
             for task in linked_tasks: task.status = 'in_progress'
+        else:
+            for task in linked_tasks: task.status = 'open'
     s.commit()
     return RedirectResponse(f'/projects/{pid}#project-line', 303)
 
@@ -2277,11 +2422,11 @@ def invite_user(request: Request, email: str = Form(...), role: str = Form(...),
 
 
 @app.post('/projects')
-def add_project(request: Request, name: str = Form(...), client: str = Form(''), address: str = Form(''), budget: float = Form(0), start_date: str = Form(''), end_date: str = Form(''), s: Session = Depends(db)):
+def add_project(request: Request, name: str = Form(...), client: str = Form(''), address: str = Form(''), budget: float = Form(0), currency_code: str = Form('USD'), start_date: str = Form(''), end_date: str = Form(''), s: Session = Depends(db)):
     u = require_user(request, s)
     if u.role not in ['owner_admin', 'operations_manager', 'project_manager']:
         raise HTTPException(403, 'Not permitted')
-    s.add(Project(company_id=u.company_id, name=name.strip(), client=client, address=address, budget=budget, start_date=start_date, end_date=end_date))
+    s.add(Project(company_id=u.company_id, name=name.strip(), client=client, address=address, budget=budget, currency_code=currency_code.strip().upper() if currency_code.strip().upper() in {'USD','PKR','CAD','AED','SAR','GBP','EUR'} else 'USD', start_date=start_date, end_date=end_date))
     s.commit()
     return RedirectResponse('/dashboard', 303)
 

@@ -12,6 +12,10 @@ def test_ai_plan_table_is_created_additively():
 def test_groq_planner_routes_exist():
     paths = {r.path for r in app.app.routes}
     assert '/projects/{pid}/ai-plan/generate' in paths
+    assert '/projects/{pid}/ai-plan/answer' in paths
+    assert '/projects/{pid}/ai-plan/approve-all' in paths
+    assert '/projects/{pid}/tasks/{tid}/status' in paths
+    assert '/projects/{pid}/currency' in paths
     assert '/projects/{pid}/ai-plan/{plan_id}/approve' in paths
     assert '/projects/{pid}/ai-plan-items/{item_id}/assign' in paths
     assert '/projects/{pid}/ai-contract-delete-review' in paths
@@ -21,6 +25,10 @@ def test_groq_planner_routes_exist():
 def test_project_template_contains_ai_task_planner_and_contract_review():
     html = Path('templates/project_detail.html').read_text()
     assert 'One simple AI setup — Groq plans every stage' in html
+    assert 'Friendly AI project interview' in html
+    assert 'Approve all stages & create tasks' in html
+    assert 'Save answer & next question' in html
+    assert 'Project currency' in html
     assert 'Save stage + show in Project Line' in html
     assert 'Linked to Project Line' in html
     assert 'Timeline:' in html
@@ -57,7 +65,7 @@ def test_ai_stage_approval_links_tasks_vendor_and_timeline_to_project_line():
     assert 'stage.linked_work_package_id = wp.id' in source
     assert 'subcontractor_contact=(stage.vendor_contact or' in source
     assert 'start_date=stage.start_date or' in source
-    assert 'linked_stage.status = 'completed'' in source
+    assert "linked_stage.status = 'completed'" in source
     html = Path('templates/project_detail.html').read_text()
     assert 'Next stage' in html
     assert 'Vendor:' in html
