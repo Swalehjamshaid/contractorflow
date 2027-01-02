@@ -1272,6 +1272,7 @@ def project_detail(pid: int, request: Request, s: Session = Depends(db)):
     ai_plan_stages = list(s.scalars(select(ProjectAIPlanItem).where(ProjectAIPlanItem.company_id == u.company_id, ProjectAIPlanItem.project_id == pid, ProjectAIPlanItem.item_type == 'stage').order_by(ProjectAIPlanItem.id)))
     ai_plan_children = list(s.scalars(select(ProjectAIPlanItem).where(ProjectAIPlanItem.company_id == u.company_id, ProjectAIPlanItem.project_id == pid, ProjectAIPlanItem.item_type == 'subtask').order_by(ProjectAIPlanItem.id)))
     ai_plan_map = {stage.id: [x for x in ai_plan_children if x.parent_id == stage.id] for stage in ai_plan_stages}
+    pending_ai_interview = request.session.get(f'ai_interview_{pid}')
     task_revenue = sum(float(t.revenue or 0) for t in tasks)
     task_budget_cost = sum(float(t.budget_cost or 0) for t in tasks)
     task_actual_cost = sum(float(t.actual_cost or 0) for t in tasks)
@@ -1288,7 +1289,7 @@ def project_detail(pid: int, request: Request, s: Session = Depends(db)):
         paid += invoice_paid
         invoice_balances.append({'invoice': inv, 'paid': invoice_paid, 'balance': max(float(inv.amount or 0) - invoice_paid, 0)})
     # Render the project workspace with only records belonging to this project.
-    return page(request, 'project_detail.html', user=u, project=p, tasks=tasks, work_packages=work_packages, line_revenue=line_revenue, line_cost=line_cost, total_profit_loss=total_profit_loss, line_margin=line_margin, reports=reports, changes=changes, expenses=expenses, invoices=invoices, invoice_balances=invoice_balances, documents=documents, progress=progress, completed=completed, task_count=len(tasks), spent=spent, invoiced=invoiced, paid=paid, outstanding=max(invoiced-paid, 0), task_revenue=task_revenue, task_budget_cost=task_budget_cost, task_actual_cost=task_actual_cost, task_committed_cost=task_committed_cost, task_profit=task_profit, project_entries=project_entries, estimate_entries=estimate_entries, project_estimates=project_estimates, estimate_totals=estimate_totals, procurement_entries=procurement_entries, workforce_entries=workforce_entries, ai_plan_stages=ai_plan_stages, ai_plan_map=ai_plan_map, title='Project details', can_manage=u.role in ['owner_admin','operations_manager','project_manager'])
+    return page(request, 'project_detail.html', user=u, project=p, tasks=tasks, work_packages=work_packages, line_revenue=line_revenue, line_cost=line_cost, total_profit_loss=total_profit_loss, line_margin=line_margin, reports=reports, changes=changes, expenses=expenses, invoices=invoices, invoice_balances=invoice_balances, documents=documents, progress=progress, completed=completed, task_count=len(tasks), spent=spent, invoiced=invoiced, paid=paid, outstanding=max(invoiced-paid, 0), task_revenue=task_revenue, task_budget_cost=task_budget_cost, task_actual_cost=task_actual_cost, task_committed_cost=task_committed_cost, task_profit=task_profit, project_entries=project_entries, estimate_entries=estimate_entries, project_estimates=project_estimates, estimate_totals=estimate_totals, procurement_entries=procurement_entries, workforce_entries=workforce_entries, ai_plan_stages=ai_plan_stages, ai_plan_map=ai_plan_map, pending_ai_interview=pending_ai_interview, title='Project details', can_manage=u.role in ['owner_admin','operations_manager','project_manager'])
 
 
 
@@ -1421,60 +1422,89 @@ def print_project_estimate(pid: int, estimate_id: int, request: Request, s: Sess
         direct_cost=direct_cost, contingency=contingency, markup=markup, total=direct_cost+contingency+markup)
 
 
-@app.post('/projects/{pid}/ai-plan/generate')
-def generate_project_ai_plan(
-    pid: int, request: Request, task_name: str = Form(...),
-    project_scope: str = Form(''), s: Session = Depends(db)
-):
+@app.post('/projects/{pid}/ai-plan/questions')
+def start_project_ai_interview(pid: int, request: Request, task_name: str = Form(...), project_scope: str = Form(''), s: Session = Depends(db)):
     u = require_user(request, s)
     if u.role not in ['owner_admin', 'operations_manager', 'project_manager']:
         raise HTTPException(403, 'Not permitted')
     p = project_for(s, u, pid)
     task_name = task_name.strip()
     if not task_name:
-        raise HTTPException(400, 'Enter a task or construction work name.')
-    prompt = f'''You are a US construction project planner. Create a practical work breakdown structure for this project.
-Project: {p.name}
-Project location: {p.address or 'Not specified'}
-Project budget: USD {p.budget or 0}
-Requested task / work package: {task_name}
-Additional scope: {project_scope[:5000]}
-Return ONLY valid JSON with this schema:
-{{"stages":[{{"title":"...","description":"...","subtasks":[{{"title":"...","description":"...","cost_category":"materials|labor|equipment|subcontractor|permits|other","quantity":1,"unit":"LS","unit_cost":0,"estimated_cost":0,"suggested_subcontractor_trade":"..."}}]}}]}}
-Create 3-8 logical stages and 2-6 actionable subtasks per stage. For construction work, include dependencies/order, inspections or safety checks where relevant. Use realistic USD planning allowances only when defensible; otherwise set quantity, unit_cost and estimated_cost to 0 and explain missing inputs in description. Do not claim estimates are verified quotes. Do not invent actual vendor names. Return concise content.'''
+        raise HTTPException(400, 'Describe the construction work first.')
+    prompt = f"""You are a construction project interviewer. Ask 4 to 7 concise, relevant clarification questions needed to plan this work. Do not generate tasks yet.
+Project: {p.name}; location: {p.address or 'Not specified'}; budget: {p.budget or 'Not specified'}.
+Work description: {task_name}
+Known project notes: {project_scope[:5000]}
+Return only JSON: {{\"questions\":[{{\"question\":\"...\",\"hint\":\"...\"}}]}}.
+Ask only relevant unknowns: dimensions/depth, soil/groundwater, access, drawings/structural design, finishes, services, site constraints, permits/inspections, materials/labour responsibility and schedule. Do not ask for known information. Never assume safety-critical engineering details."""
     try:
-        raw, model = _groq_chat_completion([{'role':'system','content':'Return valid JSON only. Do not use markdown fences.'},{'role':'user','content':prompt}], max_tokens=5000, temperature=0.15)
-        cleaned = re.sub(r'^```(?:json)?\s*|\s*```$', '', raw.strip(), flags=re.I)
-        data = json.loads(cleaned)
-        stages = data.get('stages') or []
-        if not stages or len(stages) > 12:
-            raise ValueError('AI returned an invalid number of stages.')
-        created = []
-        for stage in stages:
-            title = str(stage.get('title','')).strip()[:220]
-            if not title: continue
-            parent = ProjectAIPlanItem(company_id=u.company_id, project_id=pid, created_by=u.id,
-                item_type='stage', title=title, description=str(stage.get('description',''))[:5000], status='draft')
-            s.add(parent); s.flush(); created.append(parent)
-            for sub in (stage.get('subtasks') or [])[:10]:
-                sub_title = str(sub.get('title','')).strip()[:220]
-                if not sub_title: continue
-                qty = max(float(sub.get('quantity') or 0), 0)
-                unit_cost = max(float(sub.get('unit_cost') or 0), 0)
-                estimated = max(float(sub.get('estimated_cost') or qty*unit_cost), 0)
-                s.add(ProjectAIPlanItem(company_id=u.company_id, project_id=pid, parent_id=parent.id,
-                    created_by=u.id, item_type='subtask', title=sub_title,
-                    description=(str(sub.get('description','')) + (' | Suggested trade: '+str(sub.get('suggested_subcontractor_trade','')) if sub.get('suggested_subcontractor_trade') else ''))[:5000],
-                    cost_category=str(sub.get('cost_category','other'))[:60], quantity=qty,
-                    unit=str(sub.get('unit','LS'))[:30], unit_cost=unit_cost, estimated_cost=estimated,
-                    subcontractor='', status='draft'))
-        s.commit()
-        request.session['notice'] = f'Groq {model} generated {len(created)} construction stages. Review and approve the draft.'
+        raw, model = _groq_chat_completion([{'role':'system','content':'Return valid JSON only. No markdown.'},{'role':'user','content':prompt}], max_tokens=1800, temperature=0.15)
+        data = json.loads(re.sub(r'^```(?:json)?\s*|\s*```$', '', raw.strip(), flags=re.I))
+        questions = data.get('questions') or []
+        if not isinstance(questions, list) or not 2 <= len(questions) <= 8:
+            raise ValueError('Groq did not return 2–8 valid questions.')
+        questions = [{'question':str(x.get('question','')).strip()[:500], 'hint':str(x.get('hint','')).strip()[:250]} for x in questions if isinstance(x,dict) and str(x.get('question','')).strip()]
+        if not 2 <= len(questions) <= 8: raise ValueError('Groq returned incomplete questions.')
+        request.session[f'ai_interview_{pid}'] = {'task_name':task_name,'project_scope':project_scope[:5000],'questions':questions}
+        request.session['notice'] = f'Groq {model} prepared {len(questions)} questions. Answer them to create the project task plan.'
     except Exception as exc:
-        s.rollback()
-        logger.exception('Groq project plan generation failed for project %s', pid)
-        request.session['notice'] = f'AI plan was not saved: {str(exc)[:220]}'
-    return RedirectResponse(f'/projects/{pid}#ai-task-planner', 303)
+        logger.exception('Groq project interview failed for project %s', pid)
+        request.session['notice'] = f'AI could not prepare questions: {str(exc)[:220]}'
+    return RedirectResponse(f'/projects/{pid}#ai-task-planner',303)
+
+
+@app.post('/projects/{pid}/ai-plan/generate')
+async def generate_project_ai_plan(pid: int, request: Request, s: Session = Depends(db)):
+    u = require_user(request, s)
+    if u.role not in ['owner_admin', 'operations_manager', 'project_manager']:
+        raise HTTPException(403, 'Not permitted')
+    p = project_for(s, u, pid)
+    interview = request.session.get(f'ai_interview_{pid}')
+    if not interview:
+        request.session['notice'] = 'Start the AI interview first.'
+        return RedirectResponse(f'/projects/{pid}#ai-task-planner',303)
+    form = await request.form()
+    answers = [{'question':q['question'],'answer':str(form.get(f'question_{i}','')).strip() or 'Not provided'} for i,q in enumerate(interview['questions'])]
+    prompt = f"""You are an experienced construction planner. Create a practical ordered work breakdown structure.
+Project: {p.name}; location: {p.address or 'Not specified'}; project budget: {p.budget or 'Not specified'}.
+Main work: {interview['task_name']}
+Initial notes: {interview.get('project_scope','')}
+Clarification answers: {json.dumps(answers, ensure_ascii=False)}
+Return ONLY JSON: {{\"stages\":[{{\"title\":\"...\",\"description\":\"...\",\"subtasks\":[{{\"title\":\"...\",\"description\":\"...\",\"cost_category\":\"materials|labor|equipment|subcontractor|permits|other\",\"quantity\":0,\"unit\":\"LS\",\"unit_cost\":0,\"estimated_cost\":0,\"suggested_subcontractor_trade\":\"...\",\"dependency\":\"...\",\"duration_days\":0}}]}}],\"assumptions\":[],\"missing_information\":[]}}.
+Create 4–12 stages and 2–8 actionable subtasks per stage. Include relevant enabling works, inspections, testing and handover. Flag unknown soil, groundwater, structural and code inputs; do not invent engineering decisions, supplier quotes or actual vendors. Use the project currency. Set unsupported cost values to zero and explain missing inputs. Draft only; require human review."""
+    try:
+        raw, model = _groq_chat_completion([{'role':'system','content':'Return valid JSON only. No markdown. Do not fabricate construction facts.'},{'role':'user','content':prompt}], max_tokens=6500, temperature=0.15)
+        data = json.loads(re.sub(r'^```(?:json)?\s*|\s*```$', '', raw.strip(), flags=re.I))
+        stages = data.get('stages') or []
+        if not isinstance(stages,list) or not 1 <= len(stages) <= 15: raise ValueError('Groq returned an invalid number of stages.')
+        created=[]
+        for stage in stages:
+            if not isinstance(stage,dict): continue
+            title=str(stage.get('title','')).strip()[:220]
+            if not title: continue
+            parent=ProjectAIPlanItem(company_id=u.company_id,project_id=pid,created_by=u.id,item_type='stage',title=title,description=str(stage.get('description',''))[:5000],status='draft')
+            s.add(parent); s.flush(); created.append(parent)
+            children=stage.get('subtasks') or []
+            if not isinstance(children,list): children=[]
+            for sub in children[:12]:
+                if not isinstance(sub,dict): continue
+                sub_title=str(sub.get('title','')).strip()[:220]
+                if not sub_title: continue
+                try:
+                    qty=max(float(sub.get('quantity') or 0),0); unit_cost=max(float(sub.get('unit_cost') or 0),0); cost=max(float(sub.get('estimated_cost') or qty*unit_cost),0)
+                except (TypeError,ValueError): qty=unit_cost=cost=0.0
+                desc=str(sub.get('description',''))
+                for label,key in [('Suggested trade','suggested_subcontractor_trade'),('Dependency','dependency'),('Duration days','duration_days')]:
+                    if sub.get(key) not in (None,''): desc += f" | {label}: {sub[key]}"
+                s.add(ProjectAIPlanItem(company_id=u.company_id,project_id=pid,parent_id=parent.id,created_by=u.id,item_type='subtask',title=sub_title,description=desc[:5000],cost_category=str(sub.get('cost_category','other'))[:60],quantity=qty,unit=str(sub.get('unit','LS'))[:30],unit_cost=unit_cost,estimated_cost=cost,subcontractor='',status='draft'))
+        if not created: raise ValueError('Groq returned no usable stages.')
+        s.commit(); request.session.pop(f'ai_interview_{pid}',None)
+        missing=data.get('missing_information') or []
+        request.session['notice']=f'Groq {model} saved {len(created)} draft stages and subtasks to PostgreSQL. Review and approve them.' + ((' Missing information: '+ '; '.join(map(str,missing[:4]))[:300]) if missing else '')
+    except Exception as exc:
+        s.rollback(); logger.exception('Groq project plan generation failed for project %s',pid)
+        request.session['notice']=f'AI plan was not saved: {str(exc)[:220]}'
+    return RedirectResponse(f'/projects/{pid}#ai-task-planner',303)
 
 
 @app.post('/projects/{pid}/ai-plan/{plan_id}/approve')
