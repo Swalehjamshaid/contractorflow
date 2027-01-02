@@ -1210,7 +1210,8 @@ def project_detail(pid: int, request: Request, s: Session = Depends(db)):
     progress = round((completed / len(tasks)) * 100) if tasks else 0
     spent = sum(float(x.amount or 0) for x in expenses)
     invoiced = sum(float(x.amount or 0) for x in invoices)
-    documents = list(s.scalars(select(ProjectDocument).where(cast(ProjectDocument.company_id, String) == str(u.company_id), ProjectDocument.project_id == pid).order_by(ProjectDocument.id.desc())))
+    # Legacy production databases may store either ownership key as TEXT while newer ORM models use INTEGER. Cast both sides to text so the workspace can load without a destructive schema migration.
+    documents = list(s.scalars(select(ProjectDocument).where(cast(ProjectDocument.company_id, String) == str(u.company_id), cast(ProjectDocument.project_id, String) == str(pid)).order_by(ProjectDocument.id.desc())))
     task_revenue = sum(float(t.revenue or 0) for t in tasks)
     task_budget_cost = sum(float(t.budget_cost or 0) for t in tasks)
     task_actual_cost = sum(float(t.actual_cost or 0) for t in tasks)
