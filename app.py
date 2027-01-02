@@ -170,6 +170,11 @@ class ProjectAIPlanItem(Base):
     unit_cost: Mapped[float] = mapped_column(Float, default=0)
     estimated_cost: Mapped[float] = mapped_column(Float, default=0)
     subcontractor: Mapped[str] = mapped_column(String(180), default='')
+    suggested_trade: Mapped[str] = mapped_column(String(120), default='')
+    dependency: Mapped[str] = mapped_column(Text, default='')
+    duration_days: Mapped[int] = mapped_column(Integer, default=0)
+    start_date: Mapped[str] = mapped_column(String(30), default='')
+    end_date: Mapped[str] = mapped_column(String(30), default='')
     linked_task_id: Mapped[Optional[int]] = mapped_column(ForeignKey('tasks.id'), nullable=True, index=True)
     status: Mapped[str] = mapped_column(String(30), default='draft')
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
@@ -1566,7 +1571,7 @@ WORK DESCRIPTION: {task_name}
 OTHER NOTES: {project_scope[:5000]}
 Ask 5 to 10 high-value questions tailored to this exact scope. Do not ask questions whose answers are already present.
 For a basement, consider dimensions, excavation depth, soil/geotechnical report, groundwater, shoring, access, structural drawings, waterproofing/drainage, intended use, utilities, finishes, permits/inspections, schedule and procurement responsibility.
-For other work, ask only relevant questions. Include a short hint explaining why each answer matters.
+For all work, cover only relevant questions across: project dimensions/scope, drawings and existing conditions, local permits and inspections, quality/acceptance criteria, start/deadline and working calendar, sequencing/dependencies, materials/specifications, labor/trades, equipment, vendor/subcontractor responsibilities, procurement lead times, budget/cost allowances, contingency, payment milestones, site logistics, safety planning and closeout/warranty. Ask one question per form field and make questions answerable in plain language. Include a short hint explaining why each answer matters. Do not assume US jurisdiction; ask for state/city and applicable code authority if missing.
 Return ONLY JSON: {{"questions":[{{"question":"...","hint":"..."}}]}}."""
     try:
         raw, model = _groq_chat_completion([
@@ -1612,8 +1617,8 @@ MAIN SCOPE: {interview['task_name']}
 PROJECT NOTES: {interview.get('project_scope','')}
 OWNER ANSWERS: {json.dumps(answers, ensure_ascii=False)}
 Return ONLY JSON:
-{{"stages":[{{"title":"...","description":"...","subtasks":[{{"title":"...","description":"...","cost_category":"materials|labor|equipment|subcontractor|permits|other","quantity":0,"unit":"LS","unit_cost":0,"estimated_cost":0,"suggested_subcontractor_trade":"...","dependency":"...","duration_days":0}}]}}],"assumptions":[],"missing_information":[]}}
-Create 4–15 ordered stages and 2–10 actionable subtasks per stage. Include site setup, enabling works, construction, MEP/services, inspections/testing and closeout where relevant. Include task descriptions that explain the work and acceptance/checkpoint. Include dependencies and durations. Use zero for cost/quantity if data is insufficient; do not fabricate supplier quotes, engineering design, soil conditions, actual subcontractor names or verified rates. Put uncertainty and required professional verification in missing_information/assumptions. Draft only, not an approved budget."""
+{{"stages":[{{"title":"...","description":"...","subtasks":[{{"title":"...","description":"...","cost_category":"materials|labor|equipment|subcontractor|permits|other","quantity":0,"unit":"LS","unit_cost":0,"estimated_cost":0,"suggested_subcontractor_trade":"...","suggested_vendor_scope":"...","dependency":"...","duration_days":0,"start_day":1,"end_day":3,"milestone":"...","inspection_or_permit":"...","procurement_lead_days":0}}]}}],"assumptions":[],"missing_information":[]}}
+Create 4–15 ordered stages and 2–10 actionable subtasks per stage. Include site setup, enabling works, construction, MEP/services, inspections/testing and closeout where relevant. Include task descriptions, acceptance checkpoints, dependencies, duration_days, start_day/end_day offsets from project start, milestones, permits/inspections and procurement lead times. Provide a realistic cost breakdown by materials, labor, equipment, subcontractor, permits and other; show quantities, units, unit costs and extended costs only when supported by the answers. Suggest vendor trade/scope, NEVER invent actual vendor names. Schedule tasks sequentially unless a real dependency permits overlap; flag critical path assumptions. Treat estimates as planning allowances, not quotes. Use zero for cost/quantity if data is insufficient; do not fabricate supplier quotes, engineering design, soil conditions, actual subcontractor names or verified rates. Put uncertainty and required licensed-professional verification in missing_information/assumptions. Draft only, not an approved budget."""
     try:
         raw, model = _groq_chat_completion([
             {'role':'system','content':'Return valid JSON only. No markdown. You are a careful construction planner; never invent safety-critical facts.'},
@@ -1642,15 +1647,34 @@ Create 4–15 ordered stages and 2–10 actionable subtasks per stage. Include s
                 except (TypeError, ValueError):
                     qty = unit_cost = cost = duration = 0
                 details = str(sub.get('description',''))
-                for label, key in [('Suggested trade','suggested_subcontractor_trade'),
-                                   ('Dependency','dependency'), ('Duration days','duration_days')]:
-                    if sub.get(key) not in (None, ''):
-                        details += f" | {label}: {sub[key]}"
+                trade = str(sub.get('suggested_subcontractor_trade','') or sub.get('suggested_vendor_scope',''))[:120]
+                dependency = str(sub.get('dependency',''))[:1000]
+                try:
+                    duration = max(int(sub.get('duration_days') or 0), 0)
+                    start_day = max(int(sub.get('start_day') or 0), 0)
+                    end_day = max(int(sub.get('end_day') or (start_day + duration if start_day else duration)), 0)
+                except (TypeError, ValueError):
+                    duration = start_day = end_day = 0
+                start_date = end_date = ''
+                try:
+                    project_start = datetime.strptime((p.start_date or '').strip()[:10], '%Y-%m-%d').date()
+                    if start_day: start_date = (project_start + timedelta(days=start_day - 1)).isoformat()
+                    if end_day: end_date = (project_start + timedelta(days=end_day - 1)).isoformat()
+                except ValueError:
+                    pass
+                for label, value in [('Suggested trade', trade), ('Dependency', dependency),
+                                     ('Duration days', duration), ('Milestone', sub.get('milestone','')),
+                                     ('Inspection / permit', sub.get('inspection_or_permit','')),
+                                     ('Procurement lead days', sub.get('procurement_lead_days',''))]:
+                    if value not in (None, ''):
+                        details += f" | {label}: {value}"
                 s.add(ProjectAIPlanItem(company_id=u.company_id, project_id=pid, parent_id=parent.id,
                     created_by=u.id, item_type='subtask', title=str(sub['title']).strip()[:220],
                     description=details[:5000], cost_category=str(sub.get('cost_category','other'))[:60],
                     quantity=qty, unit=str(sub.get('unit','LS'))[:30], unit_cost=unit_cost,
-                    estimated_cost=cost, subcontractor='', status='draft'))
+                    estimated_cost=cost, subcontractor='', suggested_trade=trade,
+                    dependency=dependency, duration_days=duration, start_date=start_date, end_date=end_date,
+                    status='draft'))
         if not created:
             raise ValueError('Groq returned no usable construction stages.')
         s.commit()

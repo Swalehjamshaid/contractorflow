@@ -166,3 +166,7 @@ python tests_project_line_smoke.py
 Every authenticated page includes a floating **Groq AI Assistant**. It sends the current page path, signed-in user's role, and (when inside a project) a limited project snapshot to the single configured Groq model. It can explain workflows, analyse supplied project facts, draft text, identify risks and suggest next steps across the app. It does not execute database writes, approve records, issue invoices, send email, record payments or override permissions. Those actions remain in the existing validated backend forms and routes. AI responses are advisory and must be reviewed. The assistant endpoint is `/api/v1/ai/assistant`.
 
 Set `GROQ_API_KEY` and `GROQ_MODEL=openai/gpt-oss-120b` in Railway Variables. Do not commit the key. Groq usage and model availability are subject to the provider's current terms and quotas.
+
+
+## AI project delivery planner update (2027-01-02)
+See `AI_PROJECT_DELIVERY_PLANNER_UPDATE.md` for the expanded Groq interview, timeline, cost and vendor-trade planning workflow and its production limitations.
