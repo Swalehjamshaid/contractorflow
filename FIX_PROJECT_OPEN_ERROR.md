@@ -21,3 +21,9 @@ The project document query now casts both ownership columns to text before compa
 4. If it still fails, retrieve the complete Railway traceback, including the PostgreSQL `DETAIL` and `LINE` text. Do not run a destructive schema change based on a truncated log.
 
 This fix does not modify database tables, records, Brevo settings, Groq settings, or credentials.
+
+
+## Additional task-planning and project-deletion safeguards
+- The project planner form explicitly asks for the main task / initial construction work first.
+- Groq then proposes stages and subtasks as a reviewable draft; it does not silently approve or create committed financial transactions.
+- Project deletion removes AI plan records and legacy project document rows before deleting the project, avoiding foreign-key conflicts.

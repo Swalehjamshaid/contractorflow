@@ -1,21 +1,30 @@
-# Groq AI Construction Task Planner
+# Groq AI project task planner
 
-The project workspace now includes a Groq-powered construction task planner.
+Inside a selected project, the manager enters the **main task / initial construction work**
+(for example, "Construct the basement"). The existing Groq model (`GROQ_MODEL`) proposes
+an ordered work breakdown: construction stages, actionable subtasks, descriptions, cost
+categories, quantities/units where supportable, estimated allowances and suggested
+subcontractor trades.
 
-## Workflow
-1. A project manager enters a task/work item, for example `Basement construction`.
-2. The application sends project name, location, budget, task name and optional scope to the configured single Groq model.
-3. Groq returns a structured work breakdown structure with stages and subtasks, cost categories, quantities, units, indicative costs and suggested subcontractor trades.
-4. Results are stored as draft rows in the additive `project_ai_plan_items` table.
-5. The project manager reviews the plan and approves each stage. Approval creates linked records in the existing `tasks` table for each subtask, so they appear in the existing project task register.
-6. The project manager can assign subcontractor/vendor names to subtasks or delete draft/approved plan items.
+The generated plan is saved as a draft. A project manager reviews the assumptions and
+costs, assigns actual subcontractors, edits/removes unsuitable items, and explicitly
+approves each stage. Approval creates project tasks for its subtasks. AI allowances are
+not vendor quotes or verified actual costs. Missing inputs must remain visible for human
+completion; do not treat invented rates as confirmed costs.
 
-## Contract removal safety
+## Project workspace reliability
 
-The project manager can describe which uploaded customer or subcontractor contract should be removed. Groq may identify a candidate only from the current project's contract-document list. Groq never performs the deletion. The user must review the candidate and type the exact filename to confirm. The endpoint checks company, project, document type, permissions and exact filename before deleting the document record and its stored file.
+The project document list and contract review/delete queries compare `company_id` and
+`project_id` as text values. This supports legacy databases where either ownership
+column was created as TEXT, as well as current integer columns, without altering data.
 
-## Important
-- Configure `GROQ_API_KEY` and `GROQ_MODEL` in Railway private variables.
-- AI-generated cost values are planning allowances, not vendor quotes or verified costs. Review quantities and rates before approval.
-- The new table is created by SQLAlchemy `create_all`; no existing tables or records are dropped or reset.
-- The AI plan is scoped to the authenticated user's company and selected project.
+When deleting a project, its AI plan rows are removed before linked tasks, and project
+document rows are removed using the same type-safe ownership filter. Project deletion
+remains a destructive, permission-restricted action and must require exact project-name
+confirmation in the existing UI.
+
+## Deployment
+
+Back up the Railway PostgreSQL database before deployment. Replace repository source
+files with this ZIP, retain existing Railway environment variables, and verify project
+workspace opening and AI generation in staging before production use.

@@ -1232,7 +1232,7 @@ def project_detail(pid: int, request: Request, s: Session = Depends(db)):
     progress = round((completed / len(tasks)) * 100) if tasks else 0
     spent = sum(float(x.amount or 0) for x in expenses)
     invoiced = sum(float(x.amount or 0) for x in invoices)
-    documents = list(s.scalars(select(ProjectDocument).where(cast(ProjectDocument.company_id, String) == str(u.company_id), ProjectDocument.project_id == pid).order_by(ProjectDocument.id.desc())))
+    documents = list(s.scalars(select(ProjectDocument).where(cast(ProjectDocument.company_id, String) == str(u.company_id), cast(ProjectDocument.project_id, String) == str(pid)).order_by(ProjectDocument.id.desc())))
     ai_plan_stages = list(s.scalars(select(ProjectAIPlanItem).where(ProjectAIPlanItem.company_id == u.company_id, ProjectAIPlanItem.project_id == pid, ProjectAIPlanItem.item_type == 'stage').order_by(ProjectAIPlanItem.id)))
     ai_plan_children = list(s.scalars(select(ProjectAIPlanItem).where(ProjectAIPlanItem.company_id == u.company_id, ProjectAIPlanItem.project_id == pid, ProjectAIPlanItem.item_type == 'subtask').order_by(ProjectAIPlanItem.id)))
     ai_plan_map = {stage.id: [x for x in ai_plan_children if x.parent_id == stage.id] for stage in ai_plan_stages}
@@ -1503,7 +1503,7 @@ def ai_contract_delete_review(pid: int, request: Request, instruction: str = For
         raise HTTPException(403, 'Not permitted')
     p = project_for(s, u, pid)
     docs = list(s.scalars(select(ProjectDocument).where(
-        cast(ProjectDocument.company_id, String) == str(u.company_id), ProjectDocument.project_id == pid,
+        cast(ProjectDocument.company_id, String) == str(u.company_id), cast(ProjectDocument.project_id, String) == str(pid),
         ProjectDocument.document_type.in_(['customer_contract','subcontractor_agreement']))))
     if not docs:
         return page(request, 'message.html', title='No contracts found', message='There are no customer or subcontractor contract documents in this project.', user=u)
@@ -1530,7 +1530,7 @@ def delete_contract_confirmed(pid: int, document_id: int, request: Request,
         raise HTTPException(403, 'Not permitted')
     project_for(s, u, pid)
     doc = s.scalar(select(ProjectDocument).where(ProjectDocument.id == document_id,
-        cast(ProjectDocument.company_id, String) == str(u.company_id), ProjectDocument.project_id == pid,
+        cast(ProjectDocument.company_id, String) == str(u.company_id), cast(ProjectDocument.project_id, String) == str(pid),
         ProjectDocument.document_type.in_(['customer_contract','subcontractor_agreement'])))
     if not doc: raise HTTPException(404, 'Contract document not found')
     if confirm_filename.strip() != doc.filename:
@@ -1651,7 +1651,15 @@ def delete_project(pid: int, request: Request, confirm_name: str = Form(...), s:
     for iid in invoice_ids:
         for payment in list(s.scalars(select(Payment).where(Payment.company_id == u.company_id, Payment.invoice_id == iid))):
             s.delete(payment)
-    for model in (EstimateLine, ProjectEstimate, Task, WorkPackage, DailyReport, ChangeOrder, Expense, Invoice, ProjectDocument, ProjectEntry):
+    for obj in list(s.scalars(select(ProjectAIPlanItem).where(ProjectAIPlanItem.company_id == u.company_id, ProjectAIPlanItem.project_id == pid))):
+        s.delete(obj)
+    # Legacy project_documents installations may store ownership IDs as TEXT.
+    for doc in list(s.scalars(select(ProjectDocument).where(
+        cast(ProjectDocument.company_id, String) == str(u.company_id),
+        cast(ProjectDocument.project_id, String) == str(pid)
+    ))):
+        s.delete(doc)
+    for model in (EstimateLine, ProjectEstimate, Task, WorkPackage, DailyReport, ChangeOrder, Expense, Invoice, ProjectEntry):
         for obj in list(s.scalars(select(model).where(model.company_id == u.company_id, model.project_id == pid))):
             s.delete(obj)
     s.delete(p)

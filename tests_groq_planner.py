@@ -20,7 +20,7 @@ def test_groq_planner_routes_exist():
 
 def test_project_template_contains_ai_task_planner_and_contract_review():
     html = Path('templates/project_detail.html').read_text()
-    assert 'Generate stages and subtasks with Groq' in html
+    assert 'Ask Groq to divide this task into stages and subtasks' in html
     assert 'Assign subcontractor / vendor' in html
     assert 'Ask Groq to find a contract you want to remove' in html
 
@@ -29,3 +29,12 @@ def test_contract_delete_requires_exact_filename_confirmation():
     source = Path('app.py').read_text()
     assert "if confirm_filename.strip() != doc.filename" in source
     assert "Nothing was deleted." in source
+
+
+def test_legacy_project_document_ids_are_compared_as_text():
+    source = Path("app.py").read_text()
+    assert "cast(ProjectDocument.company_id, String) == str(u.company_id)" in source
+    assert "cast(ProjectDocument.project_id, String) == str(pid)" in source
+    # Project deletion removes AI plan rows and legacy document rows before parent project deletion.
+    assert "select(ProjectAIPlanItem)" in source
+    assert "select(ProjectDocument)" in source
